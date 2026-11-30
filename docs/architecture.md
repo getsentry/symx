@@ -577,7 +577,7 @@ Instead, Symx relies on a combination of:
 - **live meta reloads** on each iteration,
 - **GCS generation-match writes** for metadata updates.
 
-For example, both `IpswGcsStorage.update_meta_item()` and `OtaGcsStorage.update_meta_item()` perform read-modify-write cycles guarded by `if_generation_match`. On conflict they retry.
+Metadata persistence is backed by `VersionedJsonStore` (`symx/versioned_store.py`), which guards JSON blob writes with `if_generation_match`. `IpswGcsStorage.update_source()` and `OtaGcsStorage.update_meta_item()` retry on generation conflicts by reloading remote metadata and reapplying only their scoped workflow-state changes, while `symx.admin.remote` performs a strict single-shot compare-and-swap against the operator's snapshot generation.
 
 This keeps the architecture simple, but it also means:
 

@@ -11,21 +11,20 @@ import sentry_sdk.metrics
 from deepdiff import DeepDiff
 from pydantic import (
     BaseModel,
-    computed_field,
     Field,
-    field_validator,
-    ValidationError,
     HttpUrl,
+    ValidationError,
+    computed_field,
+    field_validator,
 )
 
 from symx.ipsw.model import (
-    IpswReleaseStatus,
-    IpswPlatform,
-    IpswArtifactHashes,
     IpswArtifact,
     IpswArtifactDb,
+    IpswArtifactHashes,
+    IpswPlatform,
+    IpswReleaseStatus,
     IpswSource,
-    ARTIFACTS_META_JSON,
 )
 
 APPLEDB_REPO_URL = "https://github.com/littlebyteorg/appledb.git"
@@ -189,9 +188,8 @@ def compare_artifacts_with_diff(existing: IpswArtifact, new: IpswArtifact) -> tu
 
 
 class AppleDbIpswImport:
-    def __init__(self, processing_dir: Path) -> None:
-        self._processing_dir = processing_dir
-        self._load_meta_db()
+    def __init__(self, meta_db: IpswArtifactDb) -> None:
+        self.meta_db = meta_db
         self.processed_file_count = 0
         self.artifact_wo_sources_count = 0
         self.new_artifacts: list[IpswArtifact] = []
@@ -216,7 +214,7 @@ class AppleDbIpswImport:
                         span.set_attribute("platform", str(platform))
                         span.set_attribute("ipsw.import.appledb.platform", str(platform))
                         self._process_platform(platform)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             sentry_sdk.capture_exception(e)
             logger.warning("Failed to sync IPSW meta-data.", extra={"exception": e})
         finally:
@@ -227,23 +225,6 @@ class AppleDbIpswImport:
             )
             sentry_sdk.metrics.distribution("ipsw.meta_sync.processed_files", self.processed_file_count)
             sentry_sdk.metrics.distribution("ipsw.meta_sync.artifacts_without_sources", self.artifact_wo_sources_count)
-
-    def _store_ipsw_meta(self) -> None:
-        with open(self._processing_dir / ARTIFACTS_META_JSON, "w") as fp:
-            fp.write(self.meta_db.model_dump_json())
-
-    def _load_meta_db(self) -> None:
-        try:
-            fp = open(self._processing_dir / ARTIFACTS_META_JSON)
-        except IOError:
-            self.meta_db = IpswArtifactDb()
-        else:
-            with fp:
-                self.meta_db = IpswArtifactDb.model_validate_json(fp.read())
-                logger.info(
-                    "Loaded IPSW meta-data from processing directory.",
-                    extra={"processing_dir": self._processing_dir, "num_artifacts": len(self.meta_db.artifacts)},
-                )
 
     def _process_platform(self, platform: str) -> None:
         self.current_platform = platform
@@ -290,7 +271,7 @@ class AppleDbIpswImport:
             with open(file_path, "r", encoding="utf-8") as f:
                 file_content = f.read()
             src_artifact = AppleDbArtifact.model_validate_json(file_content)
-        except (IOError, OSError) as e:
+        except OSError as e:
             logger.error("Failed to read AppleDb artifact file.", extra={"file_path": file_path, "exception": e})
             return
         except ValidationError as e:

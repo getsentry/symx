@@ -1,17 +1,13 @@
 import datetime
 import logging
 import shutil
-from dataclasses import dataclass
-from pathlib import Path
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from pathlib import Path
 
 import sentry_sdk
 import sentry_sdk.metrics
-from google.cloud.exceptions import PreconditionFailed
-from google.cloud.storage import Blob, Bucket, Client
+from google.cloud.storage import Bucket
 
-from symx.telemetry import set_diagnostic
-from symx.model import ArtifactProcessingState
 from symx.gcs import (
     ARTIFACT_UPLOAD_CHUNK_SIZE,
     SYMX_GCS_RETRY,
@@ -19,22 +15,38 @@ from symx.gcs import (
     try_download_to_filename,
     upload_symbol_binaries,
 )
+from symx.ipsw.mirror import verify_download
 from symx.ipsw.model import (
     ARTIFACTS_META_JSON,
-    IpswArtifactDb,
     IpswArtifact,
+    IpswArtifactDb,
     IpswSource,
 )
-from symx.ipsw.mirror import verify_download
 from symx.ipsw.storage import IpswStorage
+from symx.model import ArtifactProcessingState
+from symx.telemetry import set_diagnostic
+from symx.versioned_store import VersionedBucket, VersionedJsonStore, VersionedSnapshot
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
-class IpswMetaSnapshot:
-    db: IpswArtifactDb
-    generation: int
+class _IpswMetaCodec:
+    def loads(self, raw: str) -> IpswArtifactDb:
+        return IpswArtifactDb.model_validate_json(raw)
+
+    def dumps(self, value: IpswArtifactDb) -> str:
+        return value.model_dump_json()
+
+    def empty(self) -> IpswArtifactDb:
+        return IpswArtifactDb()
+
+    def clone(self, value: IpswArtifactDb) -> IpswArtifactDb:
+        return value.model_copy(deep=True)
+
+
+def ipsw_meta_store(bucket: VersionedBucket) -> VersionedJsonStore[IpswArtifactDb]:
+    """Create a generation-matched JSON store for ``ipsw_meta.json``."""
+    return VersionedJsonStore(bucket, ARTIFACTS_META_JSON, _IpswMetaCodec())
 
 
 def _ipsw_artifact_sort_by_released(artifact: IpswArtifact) -> datetime.date:
@@ -71,33 +83,14 @@ def mirror_filter(
 
 
 class IpswGcsStorage(IpswStorage):
-    def __init__(self, local_dir: Path, project: str | None, bucket: str) -> None:
+    def __init__(self, local_dir: Path, bucket: Bucket) -> None:
         self.local_dir = local_dir
-        self.local_artifacts_meta = self.local_dir / ARTIFACTS_META_JSON
-        self.project = project
-        self.client: Client = Client(project=self.project)
-        self.bucket: Bucket = self.client.bucket(bucket)
+        self.bucket = bucket
+        self._meta_store = ipsw_meta_store(bucket)
 
-    def load_artifacts_meta(self) -> tuple[Blob, int]:
-        """Download IPSW metadata and return the GCS write precondition generation.
-
-        The returned generation is 0 only when the remote object was observed as absent,
-        which makes the next upload create-only. Existing objects must have a concrete
-        generation; otherwise we cannot safely perform a conditional write.
-        """
-        artifacts_meta_blob = self.bucket.blob(ARTIFACTS_META_JSON)
-        if not artifacts_meta_blob.exists():
-            self.local_artifacts_meta.unlink(missing_ok=True)
-            return artifacts_meta_blob, 0
-
-        artifacts_meta_blob.download_to_filename(str(self.local_artifacts_meta))
-        generation = artifacts_meta_blob.generation
-        if generation is None:
-            artifacts_meta_blob.reload()
-            generation = artifacts_meta_blob.generation
-        if generation is None:
-            raise RuntimeError("Failed to determine IPSW meta-data generation after download")
-        return artifacts_meta_blob, generation
+    def load_meta_snapshot(self) -> VersionedSnapshot[IpswArtifactDb]:
+        """Atomically load the IPSW metadata DB and its GCS generation."""
+        return self._meta_store.load()
 
     def upload_ipsw(self, artifact: IpswArtifact, downloaded_source: tuple[Path, IpswSource]) -> IpswArtifact:
         ipsw_file, source = downloaded_source
@@ -124,6 +117,7 @@ class IpswGcsStorage(IpswStorage):
                 if not compare_md5_hash(ipsw_file, blob):
                     logger.error("Trying to upload IPSW that already exists in mirror with a different MD5")
                     artifact.sources[source_idx].processing_state = ArtifactProcessingState.MIRRORING_FAILED
+                    artifact.sources[source_idx].update_last_run()
                     span.status = "error"
                     span.set_attribute("symx.failure_reason", "internal_error")
                     return artifact
@@ -142,59 +136,47 @@ class IpswGcsStorage(IpswStorage):
 
         return artifact
 
-    def update_meta_item(self, ipsw_meta: IpswArtifact, retry: int = 5) -> IpswArtifactDb:
-        return self.update_meta_items([ipsw_meta], retry=retry)
+    def update_source(self, artifact_key: str, source: IpswSource, *, max_attempts: int = 5) -> IpswArtifactDb:
+        """Persist processing-state fields for one IPSW source without overwriting sibling sources."""
+        target_link = str(source.link)
 
-    def update_meta_items(
+        def _apply(meta_db: IpswArtifactDb) -> None:
+            remote_artifact = meta_db.get(artifact_key)
+            if remote_artifact is None:
+                raise KeyError(f"IPSW artifact {artifact_key!r} not found in remote meta-data")
+
+            remote_source = next((s for s in remote_artifact.sources if str(s.link) == target_link), None)
+            if remote_source is None:
+                raise KeyError(f"IPSW source {target_link!r} not found in artifact {artifact_key!r}")
+
+            remote_source.processing_state = source.processing_state
+            remote_source.mirror_path = source.mirror_path
+            remote_source.last_run = source.last_run
+            remote_source.last_modified = source.last_modified
+
+        return self._meta_store.update(_apply, max_attempts=max_attempts).value
+
+    def insert_new_artifacts(
         self,
         ipsw_metas: Iterable[IpswArtifact],
         *,
-        base_snapshot: IpswMetaSnapshot | None = None,
-        retry: int = 5,
+        base_snapshot: VersionedSnapshot[IpswArtifactDb] | None = None,
+        max_attempts: int = 5,
     ) -> IpswArtifactDb:
+        """Insert brand-new IPSW artifacts without overwriting existing artifact keys."""
         pending_metas = list(ipsw_metas)
         if not pending_metas:
             if base_snapshot is not None:
-                return base_snapshot.db
-            _, meta_db, _ = self.refresh_artifacts_db()
-            return meta_db
+                return base_snapshot.value
 
-        while retry > 0:
-            if base_snapshot is None:
-                blob, meta_db, generation = self.refresh_artifacts_db()
-            else:
-                blob = self.bucket.blob(ARTIFACTS_META_JSON)
-                meta_db = base_snapshot.db.model_copy(deep=True)
-                generation = base_snapshot.generation
+            return self.load_meta_snapshot().value
 
+        def _insert(meta_db: IpswArtifactDb) -> None:
             for ipsw_meta in pending_metas:
-                meta_db.upsert(ipsw_meta.key, ipsw_meta)
+                if not meta_db.contains(ipsw_meta.key):
+                    meta_db.upsert(ipsw_meta.key, ipsw_meta.model_copy(deep=True))
 
-            try:
-                blob.upload_from_string(
-                    meta_db.model_dump_json(),
-                    if_generation_match=generation,
-                )
-                return meta_db
-            except PreconditionFailed:
-                base_snapshot = None
-                retry = retry - 1
-
-        raise RuntimeError("Failed to update meta-data items")
-
-    def refresh_artifacts_db(self) -> tuple[Blob, IpswArtifactDb, int]:
-        blob, generation = self.load_artifacts_meta()
-        if generation == 0:
-            return blob, IpswArtifactDb(), generation
-
-        try:
-            fp = open(self.local_artifacts_meta)
-        except IOError as e:
-            raise RuntimeError("Failed to read downloaded IPSW meta-data") from e
-
-        with fp:
-            meta_db = IpswArtifactDb.model_validate_json(fp.read())
-        return blob, meta_db, generation
+        return self._meta_store.update(_insert, base=base_snapshot, max_attempts=max_attempts).value
 
     def artifact_iter(
         self, filter_fun: Callable[[Iterable[IpswArtifact]], Sequence[IpswArtifact]]
@@ -212,7 +194,7 @@ class IpswGcsStorage(IpswStorage):
         :param filter_fun: a callable that expects some artifacts and returns a filtered list based on some condition
         """
         while True:
-            _, meta_db, _ = self.refresh_artifacts_db()
+            meta_db = self.load_meta_snapshot().value
             if not meta_db.artifacts:
                 logger.error("No artifacts in IPSW meta-data.")
                 return
@@ -255,6 +237,7 @@ class IpswGcsStorage(IpswStorage):
 
             if local_ipsw_path.exists():
                 span.set_attribute("downloaded_bytes", local_ipsw_path.stat().st_size)
+
             return local_ipsw_path
 
     def upload_symbols(self, prefix: str, bundle_id: str, binary_dir: Path) -> None:

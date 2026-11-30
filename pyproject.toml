@@ -37,6 +37,9 @@ dev = [
 target-version = "py312"
 line-length = 120
 
+[tool.ty.environment]
+extra-paths = ["typings"]
+
 [[tool.uv.index]]
 name = "sentry"
 url = "https://sfw.security.sentry.io/pypi/simple"

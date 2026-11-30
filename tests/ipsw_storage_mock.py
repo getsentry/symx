@@ -39,9 +39,22 @@ class InMemoryIpswStorage:
         """Retrieve an artifact from the in-memory db for test assertions."""
         return self._db.get(key)
 
-    def update_meta_item(self, ipsw_meta: IpswArtifact) -> IpswArtifactDb:
-        self._db.upsert(ipsw_meta.key, ipsw_meta)
-        self.meta_updates.append(ipsw_meta.key)
+    def update_source(self, artifact_key: str, source: IpswSource) -> IpswArtifactDb:
+        artifact = self._db.get(artifact_key)
+        if artifact is None:
+            raise KeyError(f"IPSW artifact {artifact_key!r} not found")
+
+        target_link = str(source.link)
+        stored_source = next((s for s in artifact.sources if str(s.link) == target_link), None)
+        if stored_source is None:
+            raise KeyError(f"IPSW source {target_link!r} not found in artifact {artifact_key!r}")
+
+        stored_source.processing_state = source.processing_state
+        stored_source.mirror_path = source.mirror_path
+        stored_source.last_run = source.last_run
+        stored_source.last_modified = source.last_modified
+        self.meta_updates.append(artifact_key)
+
         return self._db
 
     def artifact_iter(

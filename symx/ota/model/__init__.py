@@ -190,7 +190,9 @@ class OtaStorage(Protocol):
 
     def name(self) -> str: ...
 
-    def update_meta_item(self, ota_meta_key: str, ota_meta: OtaArtifact) -> OtaMetaData: ...
+    def update_meta_item(self, ota_meta_key: str, ota_meta: OtaArtifact) -> OtaMetaData:
+        """Persist processing-state fields for one OTA artifact without clobbering hydrated metadata."""
+        ...
 
     def upload_symbols(self, prefix: str, bundle_id: str, binary_dir: Path) -> None:
         """Upload symbol files without changing or persisting processing state."""

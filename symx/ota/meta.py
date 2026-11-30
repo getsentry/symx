@@ -321,12 +321,14 @@ def merge_meta_data(ours: OtaMetaData, theirs: OtaMetaData) -> None:
                 raise RuntimeError(f"Matching keys with different value:\n\tlocal: {our_item}\n\tapple: {their_item}")
 
             duplicate_key = generate_duplicate_key_from(ours, base_key(their_key, their_item))
-            their_item.processing_state = ArtifactProcessingState.INDEXED_DUPLICATE
-            ours[duplicate_key] = their_item
+            inserted = their_item.model_copy(deep=True)
+            inserted.processing_state = ArtifactProcessingState.INDEXED_DUPLICATE
+            ours[duplicate_key] = inserted
             identities[indexed_identity] = duplicate_key
             continue
 
-        ours[their_key] = their_item
+        inserted = their_item.model_copy(deep=True)
+        ours[their_key] = inserted
         identities[indexed_identity] = their_key
 
         # Identify and mark beta <-> normal release duplicates.
@@ -334,11 +336,11 @@ def merge_meta_data(ours: OtaMetaData, theirs: OtaMetaData) -> None:
             if our_key == their_key:
                 continue
             if (
-                their_item.hash == our_item.hash
-                and their_item.hash_algorithm == our_item.hash_algorithm
-                and their_item.platform == our_item.platform
-                and their_item.version == our_item.version
-                and their_item.build != our_item.build
+                inserted.hash == our_item.hash
+                and inserted.hash_algorithm == our_item.hash_algorithm
+                and inserted.platform == our_item.platform
+                and inserted.version == our_item.version
+                and inserted.build != our_item.build
             ):
-                their_item.processing_state = ArtifactProcessingState.INDEXED_DUPLICATE
+                inserted.processing_state = ArtifactProcessingState.INDEXED_DUPLICATE
                 break

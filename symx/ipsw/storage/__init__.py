@@ -1,5 +1,5 @@
-from pathlib import Path
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from pathlib import Path
 from typing import Protocol
 
 from symx.ipsw.model import IpswArtifact, IpswArtifactDb, IpswSource
@@ -8,7 +8,9 @@ from symx.ipsw.model import IpswArtifact, IpswArtifactDb, IpswSource
 class IpswStorage(Protocol):
     local_dir: Path
 
-    def update_meta_item(self, ipsw_meta: IpswArtifact) -> IpswArtifactDb: ...
+    def update_source(self, artifact_key: str, source: IpswSource) -> IpswArtifactDb:
+        """Persist processing-state fields for one IPSW source without overwriting sibling sources."""
+        ...
 
     def artifact_iter(
         self, filter_fun: Callable[[Iterable[IpswArtifact]], Sequence[IpswArtifact]]

@@ -79,7 +79,7 @@ class IpswArtifact(BaseModel):
 
 class IpswArtifactDb(BaseModel):
     version: int = 0
-    artifacts: dict[str, IpswArtifact] = {}
+    artifacts: dict[str, IpswArtifact] = Field(default_factory=dict)
 
     def contains(self, key: str) -> bool:
         return key in self.artifacts
@@ -88,6 +88,4 @@ class IpswArtifactDb(BaseModel):
         return self.artifacts.get(key)
 
     def upsert(self, key: str, artifact: IpswArtifact) -> None:
-        # TODO: the upsert overwrites the whole artifact, this isn't really needed in most cases.
-        #  We could extend the interface to limit the properties that should be touched.
         self.artifacts[key] = artifact

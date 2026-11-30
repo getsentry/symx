@@ -4,19 +4,26 @@ from pathlib import Path
 
 import sentry_sdk
 import typer
+from google.cloud.storage import Client
 
 from symx.gcs import parse_gcs_url
-from symx.tools import validate_shell_deps
+from symx.ipsw.extract import IpswExtractionRequest, extract_ipsw
 from symx.ipsw.model import IpswPlatform
 from symx.ipsw.mounts import extraction_directory
-from symx.ipsw.extract import IpswExtractionRequest, extract_ipsw
+from symx.ipsw.runners import (
+    extract as extract_runner,
+)
 from symx.ipsw.runners import (
     import_meta_from_appledb,
-    mirror as mirror_runner,
-    extract as extract_runner,
+)
+from symx.ipsw.runners import (
     migrate as migrate_runner,
 )
+from symx.ipsw.runners import (
+    mirror as mirror_runner,
+)
 from symx.ipsw.storage.gcs import IpswGcsStorage
+from symx.tools import validate_shell_deps
 
 ipsw_app = typer.Typer()
 
@@ -25,7 +32,9 @@ def init_storage(local_dir: Path, storage: str) -> IpswGcsStorage | None:
     uri = parse_gcs_url(storage)
     if uri is None or uri.hostname is None:
         return None
-    return IpswGcsStorage(local_dir, project=uri.username, bucket=uri.hostname)
+
+    client = Client(project=uri.username)
+    return IpswGcsStorage(local_dir, client.bucket(uri.hostname))
 
 
 @ipsw_app.command()
@@ -33,11 +42,13 @@ def meta_sync(storage: str = typer.Option(..., "--storage", "-s", help="Storage"
     """
     Synchronize meta-data with appledb.
     """
-    with sentry_sdk.start_span(parent_span=None, attributes={"sentry.op": "ipsw.meta_sync"}, name="IPSW meta-sync"):
-        with tempfile.TemporaryDirectory() as processing_dir:
-            storage_backend = init_storage(Path(processing_dir), storage)
-            if storage_backend:
-                import_meta_from_appledb(storage_backend)
+    with (
+        sentry_sdk.start_span(parent_span=None, attributes={"sentry.op": "ipsw.meta_sync"}, name="IPSW meta-sync"),
+        tempfile.TemporaryDirectory() as processing_dir,
+    ):
+        storage_backend = init_storage(Path(processing_dir), storage)
+        if storage_backend:
+            import_meta_from_appledb(storage_backend)
 
 
 @ipsw_app.command()
@@ -85,9 +96,9 @@ def extract(
 
 @ipsw_app.command()
 def extract_file(
-    ipsw_file: Path = typer.Argument(..., help="Path to a local IPSW file", exists=True),
-    platform: IpswPlatform = typer.Option(..., "--platform", "-p", help="Platform (e.g. iOS, macOS, watchOS)"),
-    output_dir: Path | None = typer.Option(None, "--output", "-o", help="Output directory (default: temp dir)"),
+    ipsw_file: Path = typer.Argument(..., help="Path to a local IPSW file", exists=True),  # noqa: B008
+    platform: IpswPlatform = typer.Option(..., "--platform", "-p", help="Platform (e.g. iOS, macOS, watchOS)"),  # noqa: B008
+    output_dir: Path | None = typer.Option(None, "--output", "-o", help="Output directory (default: temp dir)"),  # noqa: B008
 ) -> None:
     """
     Extract symbols from a local IPSW file.
@@ -116,8 +127,10 @@ def migrate(
     """
     Migrate/Maintain storage
     """
-    with sentry_sdk.start_span(parent_span=None, attributes={"sentry.op": "ipsw.migrate"}, name="IPSW migrate"):
-        with tempfile.TemporaryDirectory() as processing_dir:
-            storage_backend = init_storage(Path(processing_dir), storage)
-            if storage_backend:
-                migrate_runner(storage_backend)
+    with (
+        sentry_sdk.start_span(parent_span=None, attributes={"sentry.op": "ipsw.migrate"}, name="IPSW migrate"),
+        tempfile.TemporaryDirectory() as processing_dir,
+    ):
+        storage_backend = init_storage(Path(processing_dir), storage)
+        if storage_backend:
+            migrate_runner(storage_backend)
