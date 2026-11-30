@@ -24,15 +24,11 @@ def test_whole_artifact_upload_chunk_size(tmp_path: Path, kind: str) -> None:
         patch.object(blob, "upload_from_filename") as upload,
     ):
         if kind == "ota":
-            with patch("symx.ota.storage.gcs.Client") as client:
-                client.return_value.bucket.return_value = bucket
-                storage = OtaGcsStorage(None, "test")
+            storage = OtaGcsStorage(bucket)
             with patch.object(storage, "update_meta_item"):
                 storage.save_ota("key", artifact, artifact_file)
         else:
-            with patch("symx.ipsw.storage.gcs.Client") as client:
-                client.return_value.bucket.return_value = bucket
-                storage = IpswGcsStorage(tmp_path, None, "test")
+            storage = IpswGcsStorage(tmp_path, bucket)
             source = MagicMock()
             artifact.sources = [source]
             storage.upload_ipsw(artifact, (artifact_file, source))

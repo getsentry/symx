@@ -24,9 +24,8 @@ from symx.ipsw.mirror import verify_download
 from symx.ipsw.storage import IpswStorage
 from symx.ipsw.storage.gcs import (
     IpswGcsStorage,
-    IpswMetaSnapshot,
-    mirror_filter,
     extract_filter,
+    mirror_filter,
 )
 
 
@@ -90,9 +89,9 @@ def _set_artifact_context(span: Span, artifact: IpswArtifact) -> None:
 
 def import_meta_from_appledb(ipsw_storage: "IpswGcsStorage") -> None:
     with sentry_sdk.start_span(attributes={"sentry.op": "ipsw.meta_sync"}, name="IPSW meta-sync from AppleDB"):
-        _, base_generation = ipsw_storage.load_artifacts_meta()
+        base_snapshot = ipsw_storage.load_meta_snapshot()
 
-        importer = AppleDbIpswImport(ipsw_storage.local_dir)
+        importer = AppleDbIpswImport(base_snapshot.value)
         importer.run()
 
         logger.info("Updating IPSW meta with %d new artifacts", len(importer.new_artifacts))
@@ -103,9 +102,9 @@ def import_meta_from_appledb(ipsw_storage: "IpswGcsStorage") -> None:
         ) as upsert_span:
             upsert_span.set_attribute("count", len(importer.new_artifacts))
             if importer.new_artifacts:
-                ipsw_storage.update_meta_items(
+                ipsw_storage.insert_new_artifacts(
                     importer.new_artifacts,
-                    base_snapshot=IpswMetaSnapshot(importer.meta_db, base_generation),
+                    base_snapshot=base_snapshot,
                 )
 
 
@@ -172,7 +171,7 @@ def mirror(
                     if not download_ok:
                         artifact.sources[source_idx].processing_state = ArtifactProcessingState.MIRRORING_FAILED
                         artifact.sources[source_idx].update_last_run()
-                        ipsw_storage.update_meta_item(artifact)
+                        ipsw_storage.update_source(artifact.key, artifact.sources[source_idx])
                         source_span.status = "error"
                         source_span.set_attribute("symx.failure_reason", "internal_error")
                         artifacts_failed += 1
@@ -184,7 +183,7 @@ def mirror(
                             attributes={"sentry.op": "gcs.upload"}, name=f"Upload {source.file_name} to GCS"
                         ):
                             updated_artifact = ipsw_storage.upload_ipsw(artifact, (filepath, source))
-                        ipsw_storage.update_meta_item(updated_artifact)
+                        ipsw_storage.update_source(updated_artifact.key, updated_artifact.sources[source_idx])
                         artifacts_mirrored += 1
                         sentry_sdk.metrics.count(
                             "ipsw.mirror.succeeded", 1, attributes={"platform": str(artifact.platform)}
@@ -253,7 +252,7 @@ def extract(
                     if local_path is None:
                         artifact.sources[source_idx].processing_state = ArtifactProcessingState.MIRROR_CORRUPT
                         artifact.sources[source_idx].update_last_run()
-                        ipsw_storage.update_meta_item(artifact)
+                        ipsw_storage.update_source(artifact.key, artifact.sources[source_idx])
                         ipsw_storage.clean_local_dir()
                         source_span.status = "error"
                         source_span.set_attribute("symx.failure_reason", "internal_error")
@@ -319,7 +318,7 @@ def extract(
                     finally:
                         artifact.sources[source_idx].update_last_run()
                         try:
-                            ipsw_storage.update_meta_item(artifact)
+                            ipsw_storage.update_source(artifact.key, artifact.sources[source_idx])
                         except BaseException as update_error:
                             if unsafe_cleanup is not None:
                                 unsafe_cleanup.add_note(
@@ -372,7 +371,7 @@ sources = [
 
 
 def migrate(ipsw_storage: IpswGcsStorage) -> None:
-    _, meta_db, _ = ipsw_storage.refresh_artifacts_db()
+    meta_db = ipsw_storage.load_meta_snapshot().value
 
     for artifact in meta_db.artifacts.values():
         for source_idx, source in enumerate(artifact.sources):
@@ -383,7 +382,7 @@ def migrate(ipsw_storage: IpswGcsStorage) -> None:
                     logger.info("\tChanging %s to %s" % (source.file_name, ArtifactProcessingState.MIRRORED))
                     artifact.sources[source_idx].processing_state = ArtifactProcessingState.MIRRORED
                     artifact.sources[source_idx].update_last_run()
-                    ipsw_storage.update_meta_item(artifact)
+                    ipsw_storage.update_source(artifact.key, artifact.sources[source_idx])
 
 
 # -- Default (production) implementations of injectable interfaces --

@@ -78,10 +78,10 @@ def test_failed_metadata_update_does_not_hide_unsafe_cleanup_or_original_failure
         def extract(self, request):
             raise unsafe
 
-    def update(artifact):
+    def update(artifact_key, source):
         raise RuntimeError("metadata unavailable")
 
-    monkeypatch.setattr(storage, "update_meta_item", update)
+    monkeypatch.setattr(storage, "update_source", update)
     with pytest.raises(IpswMountCleanupError) as caught:
         extract(storage, FakeTimeout(timedelta(hours=1)), extractor=FailingExtractor())
     assert caught.value.__cause__ is original

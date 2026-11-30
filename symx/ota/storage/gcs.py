@@ -1,16 +1,11 @@
-import json
 import logging
-import tempfile
 from pathlib import Path
 
 import sentry_sdk
 import sentry_sdk.metrics
-from google.cloud.exceptions import PreconditionFailed
-from google.cloud.storage import Blob, Client, Bucket
+from google.cloud.storage import Bucket, Client
 from pydantic import TypeAdapter
 
-from symx.telemetry import set_diagnostic
-from symx.model import ArtifactProcessingState
 from symx.gcs import (
     ARTIFACT_UPLOAD_CHUNK_SIZE,
     compare_md5_hash,
@@ -18,77 +13,71 @@ from symx.gcs import (
     try_download_to_filename,
     upload_symbol_binaries,
 )
+from symx.model import ArtifactProcessingState
+from symx.ota.meta import merge_meta_data
+from symx.ota.mirror import check_ota_hash
 from symx.ota.model import (
     ARTIFACTS_META_JSON,
     OtaArtifact,
     OtaMetaData,
     OtaStorage,
 )
-from symx.ota.meta import merge_meta_data
-from symx.ota.mirror import check_ota_hash
+from symx.telemetry import set_diagnostic
+from symx.versioned_store import VersionedBucket, VersionedJsonStore
 
 logger = logging.getLogger(__name__)
 
 _OTA_META_DATA = TypeAdapter(dict[str, OtaArtifact])
 
 
+class _OtaMetaCodec:
+    def loads(self, raw: str) -> OtaMetaData:
+        return _OTA_META_DATA.validate_json(raw)
+
+    def dumps(self, value: OtaMetaData) -> str:
+        return _OTA_META_DATA.dump_json(value).decode("utf-8")
+
+    def empty(self) -> OtaMetaData:
+        return {}
+
+    def clone(self, value: OtaMetaData) -> OtaMetaData:
+        return {key: artifact.model_copy(deep=True) for key, artifact in value.items()}
+
+
+def ota_meta_store(bucket: VersionedBucket) -> VersionedJsonStore[OtaMetaData]:
+    """Create a generation-matched JSON store for ``ota_image_meta.json``."""
+    return VersionedJsonStore(bucket, ARTIFACTS_META_JSON, _OtaMetaCodec())
+
+
 def ota_mirror_path(ota_meta: OtaArtifact, ota_file: Path) -> str:
     return f"mirror/ota/{ota_meta.platform}/{ota_meta.version}/{ota_meta.build}/{ota_file.name}"
 
 
-def download_and_hydrate_meta(blob: Blob) -> tuple[OtaMetaData, int]:
-    with tempfile.NamedTemporaryFile() as f:
-        blob.download_to_filename(f.name)
-        generation = blob.generation
-        raw_meta: object = json.load(f.file)
-
-    if generation is None:
-        generation = 0
-    return _OTA_META_DATA.validate_python(raw_meta), generation
+def _apply_ota_workflow_state(target: OtaArtifact, updated: OtaArtifact) -> None:
+    target.processing_state = updated.processing_state
+    target.download_path = updated.download_path
+    target.last_run = updated.last_run
+    target.last_modified = updated.last_modified
 
 
 class OtaGcsStorage(OtaStorage):
-    def __init__(self, project: str | None, bucket: str) -> None:
-        self.project = project
-        self.client: Client = Client(project=self.project)
-        self.bucket: Bucket = self.client.bucket(bucket)
+    def __init__(self, bucket: Bucket) -> None:
+        self.bucket = bucket
+        self._meta_store = ota_meta_store(bucket)
 
     def name(self) -> str:
         return str(self.bucket.name)
 
     def save_meta(self, theirs: OtaMetaData) -> OtaMetaData:
-        retry = 5
-
-        while retry > 0:
-            blob = self.bucket.blob(ARTIFACTS_META_JSON)
-            if blob.exists():
-                ours, generation_match_precondition = download_and_hydrate_meta(blob)
-            else:
-                ours, generation_match_precondition = {}, 0
-
-            merge_meta_data(ours, theirs)
-            try:
-                # Convert Pydantic models to JSON-compatible dictionaries.
-                serializable_data = {k: v.model_dump(mode="json") for k, v in ours.items()}
-                blob.upload_from_string(
-                    json.dumps(serializable_data),
-                    if_generation_match=generation_match_precondition,
-                )
-                return ours
-            except PreconditionFailed:
-                retry = retry - 1
-
-        raise RuntimeError("Failed to update meta-data")
+        return self._meta_store.update(lambda ours: merge_meta_data(ours, theirs)).value
 
     def load_meta(self) -> OtaMetaData | None:
-        blob = self.bucket.blob(ARTIFACTS_META_JSON)
-        if blob.exists():
-            ours, _ = download_and_hydrate_meta(blob)
-        else:
+        snapshot = self._meta_store.load()
+        if not snapshot.exists:
             logger.warning("Failed to load meta-data")
             return None
 
-        return ours
+        return snapshot.value
 
     def save_ota(self, ota_meta_key: str, ota_meta: OtaArtifact, ota_file: Path) -> None:
         if not ota_file.is_file():
@@ -163,60 +152,39 @@ class OtaGcsStorage(OtaStorage):
                 span.set_attribute("downloaded_bytes", local_ota_path.stat().st_size)
             return local_ota_path
 
-    def update_meta_item(self, ota_meta_key: str, ota_meta: OtaArtifact) -> OtaMetaData:
-        retry = 5
+    def update_meta_item(self, ota_meta_key: str, ota_meta: OtaArtifact, *, max_attempts: int = 5) -> OtaMetaData:
+        """Persist processing-state fields for one OTA artifact without clobbering hydrated metadata."""
 
-        while retry > 0:
-            blob = self.bucket.blob(ARTIFACTS_META_JSON)
-            if blob.exists():
-                ours, generation_match_precondition = download_and_hydrate_meta(blob)
-            else:
-                ours, generation_match_precondition = {}, 0
+        def _apply(ours: OtaMetaData) -> None:
+            existing = ours.get(ota_meta_key)
+            if existing is None:
+                raise KeyError(f"OTA artifact {ota_meta_key!r} not found in remote meta-data")
 
-            ours[ota_meta_key] = ota_meta
-            try:
-                # Convert Pydantic models to JSON-compatible dictionaries.
-                serializable_data = {k: v.model_dump(mode="json") for k, v in ours.items()}
-                blob.upload_from_string(
-                    json.dumps(serializable_data),
-                    if_generation_match=generation_match_precondition,
-                )
-                return ours
-            except PreconditionFailed:
-                retry = retry - 1
+            _apply_ota_workflow_state(existing, ota_meta)
 
-        raise RuntimeError("Failed to update meta-data item")
+        return self._meta_store.update(_apply, max_attempts=max_attempts).value
 
-    def bulk_update_meta(self, updates: dict[str, OtaArtifact]) -> None:
-        """Apply multiple meta-data updates in a single read-modify-write cycle.
+    def bulk_update_meta(self, updates: dict[str, OtaArtifact], *, max_attempts: int = 5) -> None:
+        """Apply multiple workflow-state updates in a single read-modify-write cycle.
 
-        The generation check prevents clobbering unrelated concurrent writes, but on retry
-        the updated keys will overwrite whatever state another workflow may have set for those
-        same keys. Only use this for batch operations (like migrations) where the affected keys
-        are not being concurrently modified by other workflows.
+        The generation check prevents clobbering unrelated concurrent writes, and scoped field
+        updates preserve concurrently hydrated catalog metadata. On retry, the updated keys still
+        apply their target workflow states; only use this for batch operations (like migrations)
+        where the affected keys are not being concurrently processed by other workflows.
         """
-        retry = 5
+        if not updates:
+            return
 
-        while retry > 0:
-            blob = self.bucket.blob(ARTIFACTS_META_JSON)
-            if blob.exists():
-                ours, generation_match_precondition = download_and_hydrate_meta(blob)
-            else:
-                ours, generation_match_precondition = {}, 0
+        def _apply(ours: OtaMetaData) -> None:
+            for key, updated in updates.items():
+                existing = ours.get(key)
+                if existing is None:
+                    raise KeyError(f"OTA artifact {key!r} not found in remote meta-data")
 
-            ours.update(updates)
-            try:
-                serializable_data = {k: v.model_dump(mode="json") for k, v in ours.items()}
-                blob.upload_from_string(
-                    json.dumps(serializable_data),
-                    if_generation_match=generation_match_precondition,
-                )
-                logger.info("Bulk updated meta-data", extra={"count": len(updates)})
-                return
-            except PreconditionFailed:
-                retry = retry - 1
+                _apply_ota_workflow_state(existing, updated)
 
-        raise RuntimeError("Failed to bulk update meta-data")
+        self._meta_store.update(_apply, max_attempts=max_attempts)
+        logger.info("Bulk updated meta-data", extra={"count": len(updates)})
 
     def upload_symbols(self, prefix: str, bundle_id: str, binary_dir: Path) -> None:
         """Upload files only; the extraction runner owns the final artifact state."""
@@ -227,4 +195,6 @@ def init_storage(storage: str) -> OtaGcsStorage | None:
     uri = parse_gcs_url(storage)
     if uri is None or uri.hostname is None:
         return None
-    return OtaGcsStorage(project=uri.username, bucket=uri.hostname)
+
+    client = Client(project=uri.username)
+    return OtaGcsStorage(client.bucket(uri.hostname))

@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from pathlib import Path
 
-from google.api_core.exceptions import PreconditionFailed
-from google.cloud.storage import Blob, Bucket, Client
+from google.cloud.storage import Client
 from pydantic import TypeAdapter, ValidationError
 
+from symx.admin import gh_workflows
 from symx.admin.actions import (
     AdminStore,
     ApplyBatchRequest,
@@ -18,11 +17,12 @@ from symx.admin.actions import (
     worker_workflow_for_action,
 )
 from symx.admin.apply import AdminApplyValidationError, apply_request_to_ipsw_db, apply_request_to_ota_meta
-from symx.admin.meta_json import parse_ota_meta_json
-from symx.admin import gh_workflows
 from symx.gcs import parse_gcs_url
-from symx.ipsw.model import ARTIFACTS_META_JSON as IPSW_META_JSON, IpswArtifactDb
-from symx.ota.model import ARTIFACTS_META_JSON as OTA_META_JSON, OtaArtifact
+from symx.ipsw.model import IpswArtifactDb
+from symx.ipsw.storage.gcs import ipsw_meta_store
+from symx.ota.model import OtaArtifact
+from symx.ota.storage.gcs import ota_meta_store
+from symx.versioned_store import StaleGenerationError, VersionedBucket
 
 StatusCallback = Callable[[str], None]
 _WORKFLOW_RUNS = TypeAdapter(list[dict[str, object]])
@@ -39,28 +39,42 @@ def execute_apply_request(
 ) -> ApplyBatchResult:
     try:
         bucket = _bucket_for_storage(storage)
-        blob = bucket.blob(_meta_blob_name(request.store))
-        remote_generation = _blob_generation(blob)
-        _status(status_callback, f"Remote {request.store.value} generation is {remote_generation}.")
-        if remote_generation != request.base_generation:
-            return _result(
-                request,
-                status=ApplyBatchStatus.STALE_GENERATION,
-                remote_generation=remote_generation,
-                applied_count=0,
-                message=(
-                    f"Refusing to apply against stale generation: local={request.base_generation}, remote={remote_generation}"
-                ),
-            )
-
         if request.store == AdminStore.IPSW:
-            ipsw_db = _load_ipsw_db(blob)
-            applied_count = apply_request_to_ipsw_db(ipsw_db, request)
-            serialized_payload = ipsw_db.model_dump_json()
+
+            def _apply_ipsw(ipsw_db: IpswArtifactDb) -> int:
+                _status(status_callback, f"Remote {request.store.value} generation is {request.base_generation}.")
+                count = apply_request_to_ipsw_db(ipsw_db, request)
+                _status(
+                    status_callback,
+                    f"Uploading updated {request.store.value} meta-data with generation match {request.base_generation}…",
+                )
+                return count
+
+            _, applied_count = ipsw_meta_store(bucket).compare_and_swap(request.base_generation, _apply_ipsw)
         else:
-            ota_meta = _load_ota_meta(blob)
-            applied_count = apply_request_to_ota_meta(ota_meta, request)
-            serialized_payload = json.dumps({key: value.model_dump(mode="json") for key, value in ota_meta.items()})
+
+            def _apply_ota(ota_meta: dict[str, OtaArtifact]) -> int:
+                _status(status_callback, f"Remote {request.store.value} generation is {request.base_generation}.")
+                count = apply_request_to_ota_meta(ota_meta, request)
+                _status(
+                    status_callback,
+                    f"Uploading updated {request.store.value} meta-data with generation match {request.base_generation}…",
+                )
+                return count
+
+            _, applied_count = ota_meta_store(bucket).compare_and_swap(request.base_generation, _apply_ota)
+    except StaleGenerationError as exc:
+        _status(status_callback, f"Remote {request.store.value} generation is {exc.actual_generation}.")
+        return _result(
+            request,
+            status=ApplyBatchStatus.STALE_GENERATION,
+            remote_generation=exc.actual_generation,
+            applied_count=0,
+            message=(
+                f"Refusing to apply against stale generation: local={request.base_generation}, "
+                f"remote={exc.actual_generation}"
+            ),
+        )
     except AdminApplyValidationError as exc:
         return _result(
             request,
@@ -78,32 +92,6 @@ def execute_apply_request(
             message=str(exc),
         )
 
-    _status(
-        status_callback,
-        f"Uploading updated {request.store.value} meta-data with generation match {request.base_generation}…",
-    )
-    try:
-        blob.upload_from_string(serialized_payload, if_generation_match=request.base_generation)
-    except PreconditionFailed:
-        current_generation = _blob_generation(blob)
-        return _result(
-            request,
-            status=ApplyBatchStatus.STALE_GENERATION,
-            remote_generation=current_generation,
-            applied_count=0,
-            message=(
-                f"Remote generation changed during apply: local={request.base_generation}, remote={current_generation}"
-            ),
-        )
-    except Exception as exc:  # pragma: no cover - defensive guard around remote execution
-        return _result(
-            request,
-            status=ApplyBatchStatus.INTERNAL_ERROR,
-            remote_generation=remote_generation,
-            applied_count=0,
-            message=str(exc),
-        )
-
     worker = ensure_worker_running(request, status_callback=status_callback)
     status = ApplyBatchStatus.APPLIED
     message = f"Applied {request.action.value} to {applied_count} {request.store.value} rows."
@@ -114,7 +102,7 @@ def execute_apply_request(
     return _result(
         request,
         status=status,
-        remote_generation=remote_generation,
+        remote_generation=request.base_generation,
         applied_count=applied_count,
         message=message,
         worker=worker,
@@ -183,36 +171,12 @@ def append_apply_summary(summary_path: Path | None, result: ApplyBatchResult) ->
         summary_file.write("\n".join(lines) + "\n")
 
 
-def _bucket_for_storage(storage: str) -> Bucket:
+def _bucket_for_storage(storage: str) -> VersionedBucket:
     uri = parse_gcs_url(storage)
     if uri is None or uri.hostname is None:
         raise AdminRemoteApplyError("Unsupported or invalid GCS storage URI")
     client = Client(project=uri.username)
     return client.bucket(uri.hostname)
-
-
-def _meta_blob_name(store: AdminStore) -> str:
-    if store == AdminStore.IPSW:
-        return IPSW_META_JSON
-    return OTA_META_JSON
-
-
-def _blob_generation(blob: Blob) -> int:
-    blob.reload()
-    generation = blob.generation
-    if generation is None:
-        return 0
-    return int(generation)
-
-
-def _load_ipsw_db(blob: Blob) -> IpswArtifactDb:
-    payload = blob.download_as_text()
-    return IpswArtifactDb.model_validate_json(payload)
-
-
-def _load_ota_meta(blob: Blob) -> dict[str, OtaArtifact]:
-    raw_json = blob.download_as_text()
-    return parse_ota_meta_json(raw_json, AdminRemoteApplyError)
 
 
 def _list_workflow_runs(workflow: str, limit: int = 10) -> list[dict[str, object]]:
