@@ -8,10 +8,10 @@
   },
   "ipsw": {
     "archives": {
-      "linux_x86_64": "5d70450175f5484c84f10b917e13319045db4bdcb137c2618322f7f0712e4d2f",
-      "macOS_universal": "50203f7f5a5fd600556043ea2ac50cba14802b1a15d5016400b25cf4e510dfdc"
+      "linux_x86_64": "2a7035b67d8d66a44498ed14cc6b8e3160decf93b7db133b26c63593db24c18a",
+      "macOS_universal": "bf70bafdd4f23c7bea361ad8d27e19cb6d87f113d0f29cab3c9daf63de996a53"
     },
-    "version": "3.1.749"
+    "version": "3.1.757"
   },
   "pip": {
     "sha256": "f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13",
