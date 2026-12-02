@@ -24,14 +24,16 @@ from symx.telemetry import set_diagnostic
 from symx.diagnostics import (
     decode_subprocess_output,
     directory_data,
-    format_command,
+    filter_ipsw_usage,
+    ipsw_command_data,
+    strip_ansi,
     subprocess_result_data,
+    summarize_ipsw_stderr,
     truncate_text,
 )
 from symx.directory_archive import (
     DirectoryArchiveError,
-    compress_directory,
-    decompress_archive,
+    SplitArchiveStaging,
 )
 from symx.model import Arch
 from symx.ipsw.errors import IpswExtractError, IpswExtractTimeoutError, IpswMountCleanupError
@@ -58,22 +60,8 @@ logger = logging.getLogger(__name__)
 _MOUNT_POINT_RE = re.compile(r".*Press Ctrl\+C to unmount '(.*)'")
 _SYMSORTER_SORTED_DEBUG_FILES_RE = re.compile(r"^Sorted (\d+) debug files$")
 _SYMSORTER_CREATED_SOURCE_BUNDLES_RE = re.compile(r"^Created (\d+) source bundles$")
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
-_LEADING_IPSW_GLYPH_RE = re.compile(r"^\s*[•⨯]\s*")
-_IPSW_USAGE_RE = re.compile(r"^\s*Usage:")
-_IPSW_TERMINAL_DIAGNOSTIC_RE = re.compile(r"^\s*(?:⨯\s*|Error:\s*)")
 
 _SYS_MOUNT_CLEANUP_TIMEOUT_SECONDS = 60
-_ERROR_SUMMARY_MARKERS = (
-    "error",
-    "failed",
-    "invalid",
-    "not found",
-    "unable",
-    "unknown flag",
-    "must specify",
-)
-_IGNORED_IPSW_HELP_PREFIXES = ("Usage:", "Aliases:", "Examples:", "Flags:", "Global Flags:")
 _FCS_KEY_URL_LABEL = "[com.apple.wkms.fcs-key-url]:"
 _VENDORED_PEM_DB = Path(__file__).resolve().parent / "data" / "fcs-keys.json"
 _AEA_KEY_MAX_ATTEMPTS = 3
@@ -200,22 +188,6 @@ def vendored_ipsw_pem_db_path() -> Path | None:
     return None
 
 
-def _ipsw_command_data(
-    command: list[str],
-    stdout: str | bytes | None,
-    stderr: str | bytes | None,
-    directories: list[Path],
-) -> dict[str, object]:
-    filtered_stderr = _filter_ipsw_usage(stderr)
-    return {
-        "command": format_command(command),
-        "stdout": truncate_text(stdout),
-        "stderr": truncate_text(filtered_stderr),
-        "stderr_summary": _summarize_ipsw_stderr(filtered_stderr),
-        "directories": [directory_data(directory) for directory in directories],
-    }
-
-
 def _directory_tree_stats(directory: Path) -> DirectoryTreeStats:
     exists = directory.exists()
     is_dir = directory.is_dir()
@@ -254,6 +226,7 @@ def _directory_tree_stats(directory: Path) -> DirectoryTreeStats:
                 file_key = (entry_stat.st_dev, entry_stat.st_ino)
                 if file_key in seen_files:
                     continue
+
                 seen_files.add(file_key)
                 file_count += 1
                 total_file_size_bytes += entry_stat.st_size
@@ -340,6 +313,7 @@ def _owned_process(
             if primary is not None:
                 error.add_note(f"Process cleanup error: {cleanup_error}")
                 raise error from primary
+
             raise error from cleanup_error
 
 
@@ -361,20 +335,24 @@ def _wait_for_sys_mount(
             line = log_input.readline()
             if not line:
                 if process.poll() is not None:
-                    detail = _summarize_ipsw_stderr("\n".join(recent)) or "no mount readiness reported"
+                    detail = summarize_ipsw_stderr("\n".join(recent)) or "no mount readiness reported"
                     raise IpswExtractError(f"ipsw mount sys failed for {image.member}: {detail}")
+
                 time.sleep(0.05)
                 continue
 
             recent.append(line.rstrip())
-            match = _MOUNT_POINT_RE.match(_strip_ansi(line))
+            match = _MOUNT_POINT_RE.match(strip_ansi(line))
             if not match:
                 continue
 
             active = Path(match[1])
             if active.resolve() != mount_point.resolve():
                 raise IpswExtractError(f"ipsw reported an unowned mount point: {active}")
+
             return list(recent)
+
+    return []
 
 
 def _is_object_mapping(value: object) -> TypeGuard[Mapping[object, object]]:
@@ -394,11 +372,12 @@ def _extract_ipsw_member(ipsw_path: Path, member_name: str, output_path: Path) -
     with zipfile.ZipFile(ipsw_path) as archive:
         with archive.open(member_name) as src, output_path.open("wb") as dst:
             shutil.copyfileobj(src, dst)
+
     return output_path
 
 
 def _parse_fcs_key_url(output: str | bytes | None) -> str | None:
-    text = _strip_ansi(decode_subprocess_output(output))
+    text = strip_ansi(decode_subprocess_output(output))
     if not text:
         return None
 
@@ -406,6 +385,7 @@ def _parse_fcs_key_url(output: str | bytes | None) -> str | None:
     for idx, line in enumerate(lines):
         if line != _FCS_KEY_URL_LABEL:
             continue
+
         if idx + 1 < len(lines):
             return lines[idx + 1]
 
@@ -415,8 +395,10 @@ def _parse_fcs_key_url(output: str | bytes | None) -> str | None:
 def _fcs_key_id_from_url(url: str | None) -> str | None:
     if not url:
         return None
+
     parsed = urlparse(url)
     key_id = Path(parsed.path).name
+
     return key_id or None
 
 
@@ -424,25 +406,28 @@ def _is_transient_fcs_key_error(stderr: str | bytes | None) -> bool:
     text = decode_subprocess_output(stderr).lower()
     if "failed to connect to fcs-key url" not in text:
         return False
+
     return any(marker in text for marker in _TRANSIENT_FCS_KEY_ERROR_MARKERS)
-
-
-def _compress_directory(directory: Path) -> Path:
-    try:
-        return compress_directory(directory)
-    except DirectoryArchiveError as error:
-        raise IpswExtractError(str(error)) from error
-
-
-def _decompress_archive(archive_path: Path, target_dir: Path) -> None:
-    try:
-        decompress_archive(archive_path, target_dir)
-    except DirectoryArchiveError as error:
-        raise IpswExtractError(str(error)) from error
 
 
 def extract_ipsw(request: IpswExtractionRequest) -> Path:
     return _IpswExtractionRun(request).run()
+
+
+def _ipsw_split_dsc_file(dsc_root_file: Path, output: Path) -> None:
+    with sentry_sdk.start_span(
+        attributes={"sentry.op": "ipsw.dyld_split"}, name=f"Split IPSW DSC {dsc_root_file.name}"
+    ) as span:
+        span.set_attribute("dsc_root_file", str(dsc_root_file))
+        result = dyld_split(dsc_root_file, output)
+        set_diagnostic(span, "dyld_split", subprocess_result_data(result))
+        set_diagnostic(span, "split_output_tree", _directory_tree_stats(output).to_span_data())
+        logger.info("IPSW split cache=%s output=%s returncode=%s", dsc_root_file, output, result.returncode)
+
+        if result.returncode != 0:
+            span.status = "error"
+            span.set_attribute("symx.failure_reason", "internal_error")
+            raise IpswExtractError(f"ipsw dyld split failed for {dsc_root_file}")
 
 
 class _IpswExtractionRun:
@@ -493,14 +478,14 @@ class _IpswExtractionRun:
 
                 info_command = ["ipsw", "--no-color", "fw", "aea", "--info", str(extracted_aea)]
                 info_result = subprocess.run(info_command, capture_output=True)
-                info_command_data = _ipsw_command_data(info_command, info_result.stdout, info_result.stderr, [temp_dir])
+                info_command_data = ipsw_command_data(info_command, info_result.stdout, info_result.stderr, [temp_dir])
                 info_command_data.update(probe_data)
                 set_diagnostic(span, "aea_info", info_command_data)
 
                 if info_result.returncode != 0:
                     span.status = "error"
                     span.set_attribute("symx.failure_reason", "internal_error")
-                    summary = _summarize_ipsw_stderr(info_result.stderr) or "ipsw fw aea --info failed"
+                    summary = summarize_ipsw_stderr(info_result.stderr) or "ipsw fw aea --info failed"
                     raise IpswExtractError(f"IPSW AEA preflight failed for {self.ipsw_path}: {summary}")
 
                 fcs_key_url = _parse_fcs_key_url(info_result.stdout)
@@ -523,7 +508,7 @@ class _IpswExtractionRun:
                 key_attempt_data: list[dict[str, object]] = []
                 for attempt in range(1, _AEA_KEY_MAX_ATTEMPTS + 1):
                     key_result = subprocess.run(key_command, capture_output=True)
-                    key_command_data = _ipsw_command_data(key_command, key_result.stdout, key_result.stderr, [temp_dir])
+                    key_command_data = ipsw_command_data(key_command, key_result.stdout, key_result.stderr, [temp_dir])
                     key_command_data.update(probe_data)
                     key_command_data["attempt"] = attempt
                     key_attempt_data.append(key_command_data)
@@ -548,7 +533,7 @@ class _IpswExtractionRun:
                     span.status = "error"
                     span.set_attribute("symx.failure_reason", "internal_error")
                     summary = (
-                        _summarize_ipsw_stderr(key_result.stderr) if key_result is not None else None
+                        summarize_ipsw_stderr(key_result.stderr) if key_result is not None else None
                     ) or "ipsw fw aea --key failed"
                     raise IpswExtractError(
                         f"IPSW AEA preflight failed for {self.ipsw_path}: "
@@ -595,8 +580,6 @@ class _IpswExtractionRun:
                 command.append("-a")
                 command.append(str(arch))
 
-            stdout: bytes | None = None
-            stderr: bytes | None = None
             with _owned_process(
                 command,
                 stdout=subprocess.PIPE,
@@ -611,14 +594,14 @@ class _IpswExtractionRun:
                 except subprocess.TimeoutExpired:
                     _kill_process_group(process)
                     stdout, stderr = process.communicate(timeout=_SYS_MOUNT_CLEANUP_TIMEOUT_SECONDS)
-                    set_diagnostic(span, "ipsw_extract", _ipsw_command_data(command, stdout, stderr, [output_dir]))
+                    set_diagnostic(span, "ipsw_extract", ipsw_command_data(command, stdout, stderr, [output_dir]))
                     span.status = "error"
                     span.set_attribute("symx.failure_reason", "deadline_exceeded")
                     raise IpswExtractTimeoutError(f"ipsw extract timed out for {self.ipsw_path} ({arch_label})")
 
-                set_diagnostic(span, "ipsw_extract", _ipsw_command_data(command, stdout, stderr, [output_dir]))
+                set_diagnostic(span, "ipsw_extract", ipsw_command_data(command, stdout, stderr, [output_dir]))
                 if process.returncode != 0:
-                    stderr_text = _filter_ipsw_usage(stderr).strip()
+                    stderr_text = filter_ipsw_usage(stderr).strip()
                     if (
                         arch is not None
                         and "no dyld_shared_cache files found matching the specified archs" in stderr_text
@@ -628,8 +611,9 @@ class _IpswExtractionRun:
 
                     span.status = "error"
                     span.set_attribute("symx.failure_reason", "internal_error")
-                    stderr_summary = _summarize_ipsw_stderr(stderr)
+                    stderr_summary = summarize_ipsw_stderr(stderr)
                     detail = f": {stderr_summary}" if stderr_summary else ""
+
                     return IpswDscUnavailable(
                         arch=arch,
                         reason=IpswDscUnavailableReason.INVOCATION_FAILED,
@@ -644,6 +628,7 @@ class _IpswExtractionRun:
                 set_diagnostic(span, "processing_dir", directory_data(output_dir))
                 span.status = "error"
                 span.set_attribute("symx.failure_reason", "internal_error")
+
                 return IpswDscUnavailable(
                     arch=arch,
                     reason=IpswDscUnavailableReason.NO_EXTRACT_DIR,
@@ -655,6 +640,7 @@ class _IpswExtractionRun:
 
             set_diagnostic(span, "extract_dir", directory_data(extract_dir))
             set_diagnostic(span, "extract_output_tree", _directory_tree_stats(extract_dir).to_span_data())
+
             return IpswDscMaterialized(arch=arch, extract_dir=extract_dir)
 
     def run(self) -> Path:
@@ -678,37 +664,36 @@ class _IpswExtractionRun:
                 plan.unmatched_devices[:8],
             )
 
-        archives: list[tuple[Path, Path]] = []
-        for image in plan.system_images:
-            self._ipsw_aea_preflight(image)
-            self._symsort_sys_image(image)
-            image_archives: list[tuple[Path, Path]] = []
+        try:
+            with SplitArchiveStaging(retain_on=(IpswMountCleanupError,)) as staging:
+                for image in plan.system_images:
+                    self._ipsw_aea_preflight(image)
+                    self._symsort_sys_image(image)
+                    before_count = len(staging)
 
-            for attempt in plan.attempts_for(image):
-                image_archives.extend(self._materialize_and_archive(attempt))
+                    for attempt in plan.attempts_for(image):
+                        self._materialize_and_archive(attempt, staging)
 
-            if not image_archives:
-                raise IpswExtractError(
-                    f"IPSW image {image.member}: none of the requested architectures has a usable DSC"
-                )
+                    if len(staging) == before_count:
+                        raise IpswExtractError(
+                            f"IPSW image {image.member}: none of the requested architectures has a usable DSC"
+                        )
 
-            archives.extend(image_archives)
-        for image in plan.rosetta_images:
-            for attempt in plan.attempts_for(image):
-                if attempt.arch == Arch.X86_64:
-                    archives.extend(self._split_rosetta_dscs(attempt))
-                else:
-                    archives.extend(self._materialize_and_archive(attempt))
+                for image in plan.rosetta_images:
+                    for attempt in plan.attempts_for(image):
+                        if attempt.arch == Arch.X86_64:
+                            self._split_rosetta_dscs(attempt, staging)
+                        else:
+                            self._materialize_and_archive(attempt, staging)
 
-        # Source ownership, not image/architecture ownership. No IPSW consumer
-        # remains; release the input before restoring one split batch at a time.
-        logger.info("Deleting consumed IPSW file to save space: %s", self.ipsw_path)
-        self.ipsw_path.unlink()
-        for archive, output in archives:
-            _decompress_archive(archive, output)
-            archive.unlink()
-            self._symsort(output)
-            shutil.rmtree(output)
+                # Source ownership, not image/architecture ownership. No IPSW consumer
+                # remains. Release the input before restoring one split batch at a time.
+                logger.info("Deleting consumed IPSW file to save space: %s", self.ipsw_path)
+                self.ipsw_path.unlink()
+                for split_dir in staging.iter_restored():
+                    self._symsort(split_dir)
+        except DirectoryArchiveError as error:
+            raise IpswExtractError(str(error)) from error
 
         for name in ("split_out", "dsc", "mounts"):
             directory = self.processing_dir / name
@@ -717,7 +702,7 @@ class _IpswExtractionRun:
 
         return self.symbols_dir()
 
-    def _materialize_and_archive(self, attempt: IpswDscAttemptRequest) -> list[tuple[Path, Path]]:
+    def _materialize_and_archive(self, attempt: IpswDscAttemptRequest, staging: SplitArchiveStaging) -> None:
         with sentry_sdk.start_span(
             attributes={"sentry.op": "ipsw.extract.dsc_arch"}, name=f"{attempt.image.member} / {attempt.arch}"
         ) as span:
@@ -737,29 +722,35 @@ class _IpswExtractionRun:
                             "IPSW DSC absent image=%s arch=%s: %s",
                             attempt.image.member,
                             attempt.arch,
-                            _summarize_ipsw_stderr(message) or truncate_text(message),
+                            summarize_ipsw_stderr(message) or truncate_text(message),
                         )
-                        return []
+                        return
                     case IpswDscUnavailable(message=message):
                         raise IpswExtractError(message)
                     case IpswDscMaterialized(extract_dir=extract_dir):
                         span.set_attribute("outcome", "materialized")
-                        return self._ipsw_split(extract_dir, attempt)
+                        self._ipsw_split(extract_dir, attempt, staging)
 
-    def _archive_split(self, cache: Path, relative: Path, attempt: IpswDscAttemptRequest) -> tuple[Path, Path]:
+    def _archive_split(
+        self,
+        cache: Path,
+        relative: Path,
+        attempt: IpswDscAttemptRequest,
+        staging: SplitArchiveStaging,
+    ) -> None:
         # Include the exact image, architecture AND cache location. Two images
         # can contain different UUIDs at the same /usr/lib/... path.
         output = self.processing_dir / "split_out" / attempt.image.key / str(attempt.arch or "default") / relative
-        self._ipsw_split_dsc_file(cache, output)
-        archive = _compress_directory(output)
+        staging.track_dir(output)
+        _ipsw_split_dsc_file(cache, output)
+        staged = staging.stage(output)
         logger.info(
             "IPSW split archived image=%s arch=%s cache=%s archive=%s",
             attempt.image.member,
             attempt.arch,
             relative,
-            archive,
+            staged.archive_path,
         )
-        return archive, output
 
     def _symsort_sys_image(self, image: IpswImageTarget) -> None:
         with self._mounted_sys_image(image) as active_mount_point:
@@ -809,7 +800,7 @@ class _IpswExtractionRun:
                     logger.info("IPSW mounted image=%s selector=%s mount=%s", image.member, image.selector, mount_point)
                     yield mount_point
 
-    def _split_rosetta_dscs(self, attempt: IpswDscAttemptRequest) -> list[tuple[Path, Path]]:
+    def _split_rosetta_dscs(self, attempt: IpswDscAttemptRequest, staging: SplitArchiveStaging) -> None:
         image = attempt.image
         with image_workspace(attempt.work_dir) as root:
             dmg = root / Path(image.member).name
@@ -827,12 +818,10 @@ class _IpswExtractionRun:
             if not sources:
                 raise IpswExtractError(f"RosettaOS DMG contains no supported dyld_shared_cache files: {image.member}")
 
-            return [
-                self._archive_split(source.artifact, source.artifact.relative_to(mount_point), attempt)
-                for source in sources
-            ]
+            for source in sources:
+                self._archive_split(source.artifact, source.artifact.relative_to(mount_point), attempt, staging)
 
-    def _ipsw_split(self, extract_dir: Path, attempt: IpswDscAttemptRequest) -> list[tuple[Path, Path]]:
+    def _ipsw_split(self, extract_dir: Path, attempt: IpswDscAttemptRequest, staging: SplitArchiveStaging) -> None:
         names = {f"dyld_shared_cache_{arch}" for arch in ((attempt.arch,) if attempt.arch else tuple(Arch))}
         primaries = sorted(
             path
@@ -842,22 +831,8 @@ class _IpswExtractionRun:
         if not primaries:
             raise IpswExtractError(f"Failed to find dyld_shared_cache root-file in {extract_dir}")
 
-        return [self._archive_split(path, path.relative_to(extract_dir), attempt) for path in primaries]
-
-    def _ipsw_split_dsc_file(self, dsc_root_file: Path, output: Path) -> None:
-        with sentry_sdk.start_span(
-            attributes={"sentry.op": "ipsw.dyld_split"}, name=f"Split IPSW DSC {dsc_root_file.name}"
-        ) as span:
-            span.set_attribute("dsc_root_file", str(dsc_root_file))
-            result = dyld_split(dsc_root_file, output)
-            set_diagnostic(span, "dyld_split", subprocess_result_data(result))
-            set_diagnostic(span, "split_output_tree", _directory_tree_stats(output).to_span_data())
-            logger.info("IPSW split cache=%s output=%s returncode=%s", dsc_root_file, output, result.returncode)
-
-            if result.returncode != 0:
-                span.status = "error"
-                span.set_attribute("symx.failure_reason", "internal_error")
-                raise IpswExtractError(f"ipsw dyld split failed for {dsc_root_file}")
+        for path in primaries:
+            self._archive_split(path, path.relative_to(extract_dir), attempt, staging)
 
     def _symsort(self, split_dir: Path, ignore_errors: bool = False, record_input_tree: bool = True) -> None:
         output_dir = self.symbols_dir()
@@ -892,19 +867,13 @@ class _IpswExtractionRun:
 
 def _find_rosetta_dsc_sources(mount_point: Path) -> list[DscSplitSource]:
     sources: list[DscSplitSource] = []
+
     for label, relative_path in _ROSETTA_DSC_SOURCES:
         artifact = mount_point / relative_path
         if artifact.is_file():
             sources.append(DscSplitSource(label=label, artifact=artifact))
+
     return sources
-
-
-def _strip_ansi(text: str) -> str:
-    return _ANSI_ESCAPE_RE.sub("", text)
-
-
-def _normalize_ipsw_output_line(line: str) -> str:
-    return _LEADING_IPSW_GLYPH_RE.sub("", line).strip()
 
 
 @lru_cache(maxsize=1)
@@ -920,48 +889,6 @@ def _vendored_ipsw_pem_db_keys() -> frozenset[str]:
         raise ValueError(f"Vendored IPSW PEM DB must be a JSON object: {pem_db_path}")
 
     return frozenset(str(key) for key in raw_data_obj)
-
-
-def _filter_ipsw_usage(stderr: str | bytes | None) -> str:
-    """Remove Cobra usage blocks while retaining surrounding diagnostics."""
-    text = decode_subprocess_output(stderr)
-    if not text:
-        return ""
-
-    filtered: list[str] = []
-    suppressing_usage = False
-    for line in text.splitlines(keepends=True):
-        plain_line = _strip_ansi(line)
-        if not suppressing_usage and _IPSW_USAGE_RE.match(plain_line):
-            suppressing_usage = True
-            continue
-        if suppressing_usage:
-            if not _IPSW_TERMINAL_DIAGNOSTIC_RE.match(plain_line):
-                continue
-            suppressing_usage = False
-        filtered.append(line)
-
-    return "".join(filtered)
-
-
-def _summarize_ipsw_stderr(stderr: str | bytes | None) -> str | None:
-    text = _filter_ipsw_usage(stderr)
-    if not text:
-        return None
-
-    stripped = _strip_ansi(text)
-    lines = [_normalize_ipsw_output_line(line) for line in stripped.splitlines() if line.strip()]
-    if not lines:
-        return None
-
-    for line in reversed(lines):
-        if line.startswith(_IGNORED_IPSW_HELP_PREFIXES):
-            continue
-        lowered = line.lower()
-        if any(marker in lowered for marker in _ERROR_SUMMARY_MARKERS):
-            return line
-
-    return None
 
 
 def generate_bundle_id(file_name: str) -> str:

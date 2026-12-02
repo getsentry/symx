@@ -17,7 +17,13 @@ from subprocess import CompletedProcess
 
 import pytest
 
-from symx.diagnostics import MAX_SUBPROCESS_OUTPUT_CHARS, truncate_text
+from symx.diagnostics import (
+    MAX_SUBPROCESS_OUTPUT_CHARS,
+    filter_ipsw_usage,
+    ipsw_command_data,
+    truncate_text,
+)
+from symx.directory_archive import SplitArchiveStaging
 from symx.model import MACOS_DSC_ARCHITECTURES, Arch
 from tests.test_ipsw_systemos_images import ToolHarness, make_request, identity, COMMON
 from symx.ipsw import extract as ipsw_extract
@@ -313,10 +319,13 @@ def test_split_rosetta_dscs_splits_full_and_x86support_caches(tmp_path: Path, mo
     tools = ToolHarness(request, monkeypatch)
     plan = build_extraction_plan(request)
     attempt = next(a for a in plan.attempts if a.arch == Arch.X86_64)
-    archives = _IpswExtractionRun(request)._split_rosetta_dscs(attempt)
+    staging = SplitArchiveStaging()
+
+    _IpswExtractionRun(request)._split_rosetta_dscs(attempt, staging)
+
     assert [debug_id for debug_id, _ in tools.split_outputs] == ["rosetta.full", "rosetta.x86Support"]
-    assert len(archives) == 2
-    assert len({output for _, output in archives}) == 2
+    assert len(staging) == 2
+    assert len({entry.split_dir for entry in staging.staged}) == 2
     assert not tools.live_mounts
     assert not attempt.work_dir.exists()
 
@@ -392,7 +401,7 @@ def _direct_attempt(run: _IpswExtractionRun, arch: Arch | None = None) -> IpswDs
     ],
 )
 def test_filter_ipsw_usage_preserves_diagnostics(stderr: str, expected: str) -> None:
-    assert ipsw_extract._filter_ipsw_usage(stderr) == expected
+    assert filter_ipsw_usage(stderr) == expected
 
 
 def test_filter_ipsw_usage_removes_real_arch_probe_usage_block() -> None:
@@ -419,7 +428,7 @@ Global Flags:
 """
 
     assert (
-        ipsw_extract._filter_ipsw_usage(stderr)
+        filter_ipsw_usage(stderr)
         == """• Extracting dyld_shared_cache
       • Preparing caches: SystemOS
       • Extracted /tmp/044-44677-110.dmg.aea from UniversalMac_26.0_25A5316i_Restore.ipsw
@@ -431,7 +440,7 @@ Global Flags:
 
 
 def test_ipsw_command_data_excludes_usage_from_span_diagnostics() -> None:
-    data = ipsw_extract._ipsw_command_data(
+    data = ipsw_command_data(
         ["ipsw", "extract"],
         None,
         "progress\nUsage:\n  ipsw extract [flags]\n   ⨯ extraction failed\n",
@@ -828,7 +837,7 @@ def test_ipsw_split_raises_detailed_error_when_split_fails(tmp_path: Path, monke
     monkeypatch.setattr("symx.ipsw.extract.dyld_split", fake_dyld_split)
 
     with pytest.raises(IpswExtractError, match="ipsw dyld split failed") as exc_info:
-        extractor._ipsw_split(extract_dir, _direct_attempt(extractor))
+        extractor._ipsw_split(extract_dir, _direct_attempt(extractor), SplitArchiveStaging())
 
     message = str(exc_info.value)
     assert message == f"ipsw dyld split failed for {extract_dir / 'dyld_shared_cache_arm64e'}"
@@ -1597,8 +1606,8 @@ def test_extract_symbols_processes_macos_architectures_sequentially(
 
     monkeypatch.setattr("symx.ota.extract.extract_ota", fake_extract)
     monkeypatch.setattr("symx.ota.extract.split_dsc", fake_split)
-    monkeypatch.setattr("symx.ota.extract.compress_directory", fake_compress)
-    monkeypatch.setattr("symx.ota.extract.decompress_archive", fake_decompress)
+    monkeypatch.setattr("symx.directory_archive.compress_directory", fake_compress)
+    monkeypatch.setattr("symx.directory_archive.decompress_archive", fake_decompress)
     monkeypatch.setattr("symx.ota.extract._symsort_split_results", fake_symsort)
 
     result = extract_symbols(request)
@@ -1675,7 +1684,7 @@ def test_extract_symbols_macos_real_failure_after_success_is_not_masked(
 
     monkeypatch.setattr("symx.ota.extract.extract_ota", fake_extract)
     monkeypatch.setattr("symx.ota.extract.split_dsc", fake_split)
-    monkeypatch.setattr("symx.ota.extract.compress_directory", fake_compress)
+    monkeypatch.setattr("symx.directory_archive.compress_directory", fake_compress)
     monkeypatch.setattr(
         "symx.ota.extract._symsort_split_results",
         lambda *args: pytest.fail("symsort must not run after a later architecture fails"),
@@ -1779,8 +1788,8 @@ def test_extract_symbols_deletes_workflow_owned_ota_before_final_symsort(
 
     monkeypatch.setattr("symx.ota.extract.extract_ota", fake_extract)
     monkeypatch.setattr("symx.ota.extract.split_dsc", fake_split)
-    monkeypatch.setattr("symx.ota.extract.compress_directory", fake_compress)
-    monkeypatch.setattr("symx.ota.extract.decompress_archive", fake_decompress)
+    monkeypatch.setattr("symx.directory_archive.compress_directory", fake_compress)
+    monkeypatch.setattr("symx.directory_archive.decompress_archive", fake_decompress)
     monkeypatch.setattr("symx.ota.extract._symsort_split_results", fake_symsort)
 
     extract_symbols(request)

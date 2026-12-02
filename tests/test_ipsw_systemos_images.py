@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import HttpUrl
 
+from symx import directory_archive
 from symx.ipsw import extract as extraction
 from symx.ipsw import mounts
 from symx.ipsw.extract import IpswExtractError, IpswExtractionRequest
@@ -205,8 +206,8 @@ class ToolHarness:
         monkeypatch.setattr(extraction, "_kill_process_group", lambda process: process.kill())
         monkeypatch.setattr(extraction, "symsort", self.symsort)
         monkeypatch.setattr(extraction, "dyld_split", self.split)
-        monkeypatch.setattr(extraction, "_compress_directory", self.compress)
-        monkeypatch.setattr(extraction, "_decompress_archive", self.decompress)
+        monkeypatch.setattr(directory_archive, "compress_directory", self.compress)
+        monkeypatch.setattr(directory_archive, "decompress_archive", self.decompress)
         real_is_mount = Path.is_mount
         monkeypatch.setattr(Path, "is_mount", lambda path: path in self.live_mounts or real_is_mount(path))
 
