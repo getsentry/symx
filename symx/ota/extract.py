@@ -18,13 +18,14 @@ from sentry_sdk.traces import Span
 from symx.telemetry import set_diagnostic
 from symx.diagnostics import (
     format_command,
+    normalize_ipsw_output_line,
+    strip_ansi,
     subprocess_result_data,
     truncate_text,
 )
 from symx.directory_archive import (
     DirectoryArchiveError,
-    compress_directory,
-    decompress_archive,
+    SplitArchiveStaging,
 )
 from symx.model import MACOS_DSC_ARCHITECTURES, Arch
 from symx.fs import rmdir_if_exists
@@ -73,8 +74,6 @@ DYLD_LISTING_ENTRY_RE = re.compile(
 MAX_IPSW_LISTING_PROBE_OUTPUT_CHARS = 1000
 MAX_OTA_INFO_PLIST_BYTES = 4 * 1024 * 1024
 AEA_MAGIC = b"AEA1"
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
-_LEADING_IPSW_GLYPH_RE = re.compile(r"^\s*[•⨯]\s*")
 _PREREQUISITE_BUILD_LINE_RE = re.compile(r"^PrereqBuild\s*=\s*(\S+)\s*$", re.MULTILINE)
 IPSW_OTA_DSC_JSON_CONTRACT_RELEASE = "3.1.721"
 
@@ -139,8 +138,8 @@ def _read_post_bom_dsc_matches(artifact: Path) -> list[str]:
 
 def _dsc_entries_from_ipsw_listing(output: str) -> list[str]:
     entries: list[str] = []
-    for raw_line in _strip_ansi(output).splitlines():
-        line = _normalize_ipsw_output_line(raw_line)
+    for raw_line in strip_ansi(output).splitlines():
+        line = normalize_ipsw_output_line(raw_line)
         match = DYLD_LISTING_ENTRY_RE.search(line)
         if match:
             entries.append(match.group(0).removeprefix("./"))
@@ -242,14 +241,6 @@ def _probe_payload_dsc_inventory(artifact: Path) -> None:
             span.set_attribute("dsc_referenced", True)
         except (FileNotFoundError, OSError, ValueError, zipfile.BadZipFile) as exc:
             span.set_attribute("payload_probe_error", str(exc))
-
-
-def _strip_ansi(text: str) -> str:
-    return _ANSI_ESCAPE_RE.sub("", text)
-
-
-def _normalize_ipsw_output_line(line: str) -> str:
-    return _LEADING_IPSW_GLYPH_RE.sub("", line).strip()
 
 
 def split_dsc(
@@ -901,113 +892,80 @@ def _process_ota(request: OtaExtractionRequest) -> OtaExtractionResult:
                 return OtaSymbolsExtracted(symbol_dirs=tuple(symbol_dirs))
 
 
+def _record_ota_staging_cleanup_error(error: DirectoryArchiveError) -> None:
+    wrapped = OtaExtractError(str(error))
+    sentry_sdk.capture_exception(wrapped)
+    logger.error("%s", wrapped)
+
+
 def _process_macos_ota(request: OtaExtractionRequest) -> OtaExtractionResult:
-    archives: list[tuple[Path, Path]] = []
-    split_dirs_to_clean: list[Path] = []
     absent: list[OtaDscNotPresent] = []
-    primary_error = False
 
     try:
-        for arch in MACOS_DSC_ARCHITECTURES:
-            with sentry_sdk.start_span(
-                attributes={"sentry.op": "ota.extract.dsc_arch"},
-                name=f"Materialize+split OTA DSC {arch}",
-            ) as span:
-                span.set_attribute("arch", str(arch))
-                with tempfile.TemporaryDirectory(suffix=f"_{arch}_dsc_extract") as materialization_dir:
-                    materialization_request = OtaDscMaterializationRequest.from_extraction_request(
-                        request,
-                        output_root=Path(materialization_dir),
-                        requested_arch=arch,
-                    )
-                    match extract_ota(materialization_request):
-                        case OtaDscNotPresent() as not_present:
-                            absent.append(not_present)
-                            continue
-                        case OtaDscUnavailable() as unavailable:
-                            return _resolve_unavailable_materialization(request, unavailable)
-                        case OtaDscMaterializationResult(dscs=dscs):
-                            search_results = _dsc_search_results(dscs, request)
-                            split_dirs_to_clean.extend(result.split_dir for result in search_results)
-                            split_dirs = split_dsc(search_results)
-                            if len(split_dirs) != 1:
-                                raise OtaExtractError(
-                                    f"Expected one split directory for macOS OTA architecture {arch}, "
-                                    f"got {len(split_dirs)}"
-                                )
+        with SplitArchiveStaging(on_cleanup_error=_record_ota_staging_cleanup_error) as staging:
+            for arch in MACOS_DSC_ARCHITECTURES:
+                with sentry_sdk.start_span(
+                    attributes={"sentry.op": "ota.extract.dsc_arch"},
+                    name=f"Materialize+split OTA DSC {arch}",
+                ) as span:
+                    span.set_attribute("arch", str(arch))
+                    with tempfile.TemporaryDirectory(suffix=f"_{arch}_dsc_extract") as materialization_dir:
+                        materialization_request = OtaDscMaterializationRequest.from_extraction_request(
+                            request,
+                            output_root=Path(materialization_dir),
+                            requested_arch=arch,
+                        )
+                        match extract_ota(materialization_request):
+                            case OtaDscNotPresent() as not_present:
+                                absent.append(not_present)
+                                continue
+                            case OtaDscUnavailable() as unavailable:
+                                return _resolve_unavailable_materialization(request, unavailable)
+                            case OtaDscMaterializationResult(dscs=dscs):
+                                search_results = _dsc_search_results(dscs, request)
+                                for result in search_results:
+                                    staging.track_dir(result.split_dir)
+                                split_dirs = split_dsc(search_results)
+                                if len(split_dirs) != 1:
+                                    raise OtaExtractError(
+                                        f"Expected one split directory for macOS OTA architecture {arch}, "
+                                        f"got {len(split_dirs)}"
+                                    )
 
-                            split_dir = split_dirs[0]
-                            archive_path = split_dir.parent / f"{split_dir.name}.tar.zst"
-                            archives.append((archive_path, split_dir))
-                            try:
-                                compressed = compress_directory(split_dir)
-                            except (DirectoryArchiveError, OSError) as error:
-                                raise OtaExtractError(f"Could not compress macOS OTA {arch} split: {error}") from error
-                            if compressed != archive_path:
-                                raise OtaExtractError(
-                                    f"Unexpected macOS OTA split archive path {compressed}; expected {archive_path}"
-                                )
+                                staging.stage(split_dirs[0])
 
-        if not archives:
-            if not absent:
-                raise OtaDscProtocolError("macOS OTA architecture search produced no result")
-            unavailable = OtaDscUnavailable(
-                reason=OtaDscUnavailableReason.NO_SUPPORTED_PRIMARY,
-                report=absent[-1].report,
-                message=(
-                    "OTA DSC materialization found none of the requested macOS architectures: "
-                    f"{', '.join(str(arch) for arch in MACOS_DSC_ARCHITECTURES)}"
-                ),
+            if not staging:
+                if not absent:
+                    raise OtaDscProtocolError("macOS OTA architecture search produced no result")
+                unavailable = OtaDscUnavailable(
+                    reason=OtaDscUnavailableReason.NO_SUPPORTED_PRIMARY,
+                    report=absent[-1].report,
+                    message=(
+                        "OTA DSC materialization found none of the requested macOS architectures: "
+                        f"{', '.join(str(arch) for arch in MACOS_DSC_ARCHITECTURES)}"
+                    ),
+                )
+                return _resolve_unavailable_materialization(request, unavailable)
+
+            if request.owns_local_ota and request.local_ota.exists():
+                logger.info("Deleting workflow-owned OTA after materialization: %s", request.local_ota)
+                try:
+                    request.local_ota.unlink()
+                except OSError as error:
+                    raise OtaExtractError(
+                        f"Could not remove workflow-owned OTA {request.local_ota}: {error}"
+                    ) from error
+
+            restored_split_dirs = staging.restore_all()
+            symbol_dirs = _symsort_split_results(
+                restored_split_dirs,
+                request.platform,
+                request.bundle_id,
+                request.work_dir,
             )
-            return _resolve_unavailable_materialization(request, unavailable)
-
-        if request.owns_local_ota and request.local_ota.exists():
-            logger.info("Deleting workflow-owned OTA after materialization: %s", request.local_ota)
-            try:
-                request.local_ota.unlink()
-            except OSError as error:
-                raise OtaExtractError(f"Could not remove workflow-owned OTA {request.local_ota}: {error}") from error
-
-        restored_split_dirs: list[Path] = []
-        for archive_path, split_dir in archives:
-            try:
-                decompress_archive(archive_path, split_dir)
-                archive_path.unlink()
-            except (DirectoryArchiveError, OSError) as error:
-                raise OtaExtractError(f"Could not restore macOS OTA split {archive_path}: {error}") from error
-            restored_split_dirs.append(split_dir)
-
-        symbol_dirs = _symsort_split_results(
-            restored_split_dirs,
-            request.platform,
-            request.bundle_id,
-            request.work_dir,
-        )
-        return OtaSymbolsExtracted(symbol_dirs=tuple(symbol_dirs))
-    except BaseException:
-        primary_error = True
-        raise
-    finally:
-        cleanup_errors: list[OSError] = []
-        for archive_path, _ in archives:
-            try:
-                archive_path.unlink(missing_ok=True)
-            except OSError as error:
-                cleanup_errors.append(error)
-        for split_dir in split_dirs_to_clean:
-            try:
-                rmdir_if_exists(split_dir)
-            except OSError as error:
-                cleanup_errors.append(error)
-        if cleanup_errors:
-            cleanup_error = OtaExtractError(
-                "Could not clean macOS OTA split intermediates: " + "; ".join(str(error) for error in cleanup_errors)
-            )
-            if primary_error:
-                sentry_sdk.capture_exception(cleanup_error)
-                logger.error("%s", cleanup_error)
-            else:
-                raise cleanup_error
+            return OtaSymbolsExtracted(symbol_dirs=tuple(symbol_dirs))
+    except DirectoryArchiveError as error:
+        raise OtaExtractError(str(error)) from error
 
 
 def _dsc_search_results(
