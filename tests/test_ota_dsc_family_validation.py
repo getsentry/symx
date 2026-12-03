@@ -1,6 +1,7 @@
 """Family selection must not depend on ipsw suppressing excluded failures."""
 
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -8,7 +9,7 @@ from subprocess import CompletedProcess
 import pytest
 
 from symx.model import Arch
-from symx.ota.extract import extract_ota
+from symx.ota.materialize import BytesCommandRunner, extract_ota
 from symx.ota.model.materialization import (
     OtaDscMaterializationRequest,
     OtaDscMaterializationResult,
@@ -36,9 +37,8 @@ def request_context(tmp_path: Path) -> OtaDscMaterializationRequest:
     )
 
 
-def mock_report(
+def build_report_runner(
     request: OtaDscMaterializationRequest,
-    monkeypatch: pytest.MonkeyPatch,
     paths: list[str],
     failures: list[str | None],
     *,
@@ -46,7 +46,7 @@ def mock_report(
     source: str = "payloadv2",
     complete: bool = False,
     returncode: int = 1,
-) -> bytes:
+) -> tuple[bytes, BytesCommandRunner]:
     files: list[dict[str, str]] = []
 
     for path in paths:
@@ -68,12 +68,10 @@ def mock_report(
 
     raw = json.dumps({"schema_version": 1, "complete": complete, "files": files, "errors": errors}).encode()
 
-    monkeypatch.setattr(
-        "symx.ota.extract.subprocess.run",
-        lambda args, **kwargs: CompletedProcess(args, returncode, raw, b""),
-    )
+    def run_command(args: Sequence[str]) -> CompletedProcess[bytes]:
+        return CompletedProcess(list(args), returncode, raw, b"")
 
-    return raw
+    return raw, run_command
 
 
 @pytest.mark.parametrize(
@@ -103,15 +101,14 @@ def mock_report(
 )
 def test_materialization_selects_families_without_hiding_required_failures(
     request_context: OtaDscMaterializationRequest,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     paths: list[str],
     failures: list[str | None],
     reason: OtaDscUnavailableReason | None,
 ) -> None:
-    raw = mock_report(request_context, monkeypatch, paths, failures)
+    raw, run_command = build_report_runner(request_context, paths, failures)
 
-    result = extract_ota(request_context)
+    result = extract_ota(request_context, run_command=run_command)
 
     if reason is None:
         assert isinstance(result, OtaDscMaterializationResult)
@@ -130,28 +127,28 @@ def test_materialization_selects_families_without_hiding_required_failures(
 
 @pytest.mark.parametrize("phase", ["payload-extract", "copy", "mount", "cleanup", "future-phase"])
 def test_excluded_family_does_not_hide_other_failure_phases(
-    request_context: OtaDscMaterializationRequest, monkeypatch: pytest.MonkeyPatch, phase: str
+    request_context: OtaDscMaterializationRequest, phase: str
 ) -> None:
-    mock_report(request_context, monkeypatch, [SYSTEM, DRIVERKIT], [DRIVERKIT], phase=phase)
+    _, run_command = build_report_runner(request_context, [SYSTEM, DRIVERKIT], [DRIVERKIT], phase=phase)
 
-    result = extract_ota(request_context)
+    result = extract_ota(request_context, run_command=run_command)
 
     assert isinstance(result, OtaDscUnavailable)
     assert result.reason == OtaDscUnavailableReason.INCOMPLETE
 
 
 def test_excluded_validation_does_not_hide_mixed_extraction_errors(
-    request_context: OtaDscMaterializationRequest, monkeypatch: pytest.MonkeyPatch
+    request_context: OtaDscMaterializationRequest,
 ) -> None:
-    raw = mock_report(request_context, monkeypatch, [SYSTEM, DRIVERKIT], [DRIVERKIT])
+    raw, _ = build_report_runner(request_context, [SYSTEM, DRIVERKIT], [DRIVERKIT])
     report = json.loads(raw)
     report["errors"].append({"phase": "payload-extract", "source": "payload.026", "message": "failed"})
-    monkeypatch.setattr(
-        "symx.ota.extract.subprocess.run",
-        lambda args, **kwargs: CompletedProcess(args, 1, json.dumps(report).encode(), b""),
-    )
+    mixed_raw = json.dumps(report).encode()
 
-    result = extract_ota(request_context)
+    result = extract_ota(
+        request_context,
+        run_command=lambda args: CompletedProcess(list(args), 1, mixed_raw, b""),
+    )
 
     assert isinstance(result, OtaDscUnavailable)
     assert result.reason == OtaDscUnavailableReason.INCOMPLETE
@@ -159,46 +156,47 @@ def test_excluded_validation_does_not_hide_mixed_extraction_errors(
 
 
 def test_family_failure_must_match_reported_source(
-    request_context: OtaDscMaterializationRequest, monkeypatch: pytest.MonkeyPatch
+    request_context: OtaDscMaterializationRequest,
 ) -> None:
-    mock_report(request_context, monkeypatch, [SYSTEM, DRIVERKIT], [DRIVERKIT], source="cryptex-system-arm64e")
+    _, run_command = build_report_runner(
+        request_context, [SYSTEM, DRIVERKIT], [DRIVERKIT], source="cryptex-system-arm64e"
+    )
 
-    assert isinstance(extract_ota(request_context), OtaDscUnavailable)
+    assert isinstance(extract_ota(request_context, run_command=run_command), OtaDscUnavailable)
 
 
 @pytest.mark.parametrize(("complete", "returncode"), [(True, 0), (False, 0)])
 def test_excluded_failures_do_not_bypass_report_process_contract(
     request_context: OtaDscMaterializationRequest,
-    monkeypatch: pytest.MonkeyPatch,
     complete: bool,
     returncode: int,
 ) -> None:
-    mock_report(
-        request_context, monkeypatch, [SYSTEM, DRIVERKIT], [DRIVERKIT], complete=complete, returncode=returncode
+    _, run_command = build_report_runner(
+        request_context, [SYSTEM, DRIVERKIT], [DRIVERKIT], complete=complete, returncode=returncode
     )
 
     with pytest.raises(OtaDscProtocolError, match="complete=true with structured errors|completeness disagrees"):
-        extract_ota(request_context)
+        extract_ota(request_context, run_command=run_command)
 
 
 def test_excluded_files_are_still_validated(
-    request_context: OtaDscMaterializationRequest, monkeypatch: pytest.MonkeyPatch
+    request_context: OtaDscMaterializationRequest,
 ) -> None:
-    mock_report(request_context, monkeypatch, [SYSTEM, DRIVERKIT], [DRIVERKIT])
+    _, run_command = build_report_runner(request_context, [SYSTEM, DRIVERKIT], [DRIVERKIT])
 
     driverkit = request_context.output_root / DRIVERKIT
     driverkit.unlink()
     driverkit.symlink_to(request_context.output_root / SYSTEM)
 
     with pytest.raises(OtaDscProtocolError, match="duplicate path|not a regular file"):
-        extract_ota(request_context)
+        extract_ota(request_context, run_command=run_command)
 
 
 def test_excluded_failures_do_not_bypass_requested_architecture(
-    request_context: OtaDscMaterializationRequest, monkeypatch: pytest.MonkeyPatch
+    request_context: OtaDscMaterializationRequest,
 ) -> None:
     request = replace(request_context, requested_arch=Arch.X86_64)
-    mock_report(request, monkeypatch, [SYSTEM, DRIVERKIT], [DRIVERKIT])
+    _, run_command = build_report_runner(request, [SYSTEM, DRIVERKIT], [DRIVERKIT])
 
     with pytest.raises(OtaDscProtocolError, match="requested architecture"):
-        extract_ota(request)
+        extract_ota(request, run_command=run_command)

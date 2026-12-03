@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from subprocess import CompletedProcess
 
 import pytest
@@ -77,3 +78,32 @@ def test_validate_shell_deps_records_host_before_tool_versions(monkeypatch: pyte
     tools.validate_shell_deps()
 
     assert calls == ["host", "ipsw", "symsorter"]
+
+
+def test_tool_symsort_accepts_multiple_input_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    split_dirs = [tmp_path / "split_arm64e", tmp_path / "split_x86_64"]
+    calls: list[list[str | Path]] = []
+
+    def fake_run(args: list[str | Path], capture_output: bool) -> CompletedProcess[bytes]:
+        calls.append(args)
+        return CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("symx.tools.subprocess.run", fake_run)
+
+    output_dir = tmp_path / "symbols"
+    result = tools.symsort(output_dir, "macos", "ota_test", split_dirs)
+
+    assert result.returncode == 0
+    assert calls == [
+        [
+            "./symsorter",
+            "-zz",
+            "-o",
+            output_dir,
+            "--prefix",
+            "macos",
+            "--bundle-id",
+            "ota_test",
+            *split_dirs,
+        ]
+    ]
