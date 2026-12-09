@@ -178,7 +178,8 @@ def preflight_ipsw_aea(
             key_attempt_data: list[dict[str, object]] = []
             for attempt in range(1, _AEA_KEY_MAX_ATTEMPTS + 1):
                 key_result = run_command(key_command)
-                key_command_data = ipsw_command_data(key_command, key_result.stdout, key_result.stderr, [temp_dir])
+                # Omit stdout so raw derived AEA key material is never attached to span diagnostics.
+                key_command_data = ipsw_command_data(key_command, None, key_result.stderr, [temp_dir])
                 key_command_data.update(probe_data)
                 key_command_data["attempt"] = attempt
                 key_attempt_data.append(key_command_data)

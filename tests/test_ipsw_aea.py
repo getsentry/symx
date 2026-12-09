@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import plistlib
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from subprocess import CompletedProcess
 
@@ -117,3 +118,35 @@ def test_ipsw_aea_preflight_retries_transient_fcs_key_lookup(tmp_path: Path) -> 
 
     assert key_attempts == 2
     assert sleeps == [2]
+
+
+def test_ipsw_aea_preflight_omits_key_stdout_from_span_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ipsw_path, image = _make_aea_ipsw(tmp_path)
+    span_attrs: dict[str, object] = {}
+
+    class RecordingSpan:
+        def set_attribute(self, key: str, value: object) -> None:
+            span_attrs[key] = value
+
+    @contextmanager
+    def recording_span(*args: object, **kwargs: object) -> Generator[RecordingSpan]:
+        yield RecordingSpan()
+
+    monkeypatch.setattr("symx.ipsw.aea.sentry_sdk.start_span", recording_span)
+
+    def fake_run(command: Sequence[str]) -> CompletedProcess[bytes]:
+        if "--info" in command:
+            return CompletedProcess(
+                args=list(command),
+                returncode=0,
+                stdout=b"[com.apple.wkms.fcs-key-url]:\nhttps://wkms-public.apple.com/fcs-keys/abc=\n",
+                stderr=b"",
+            )
+        return CompletedProcess(args=list(command), returncode=0, stdout=b"derived-aea-key-material", stderr=b"")
+
+    preflight_ipsw_aea(ipsw_path, image, run_command=fake_run, pem_db_path=None)
+
+    assert "aea_key_probe.stdout" not in span_attrs
+    assert all("derived-aea-key-material" not in str(value) for value in span_attrs.values())
