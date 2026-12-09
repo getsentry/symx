@@ -10,25 +10,23 @@ preflight, mount cleanup, splitting orchestration, input deletion and runner
 finalization execute production code. No real mounts, downloads or GCS access.
 """
 
+import functools
 import io
 import plistlib
 import shutil
 import subprocess
 import zipfile
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from pydantic import HttpUrl
 
-from symx import directory_archive
-from symx.ipsw import extract as extraction
-from symx.ipsw import mounts
-from symx.ipsw.extract import IpswExtractError, IpswExtractionRequest
+from symx.ipsw import aea, extract as extraction, materialize, mounts
+from symx.ipsw.extract import IpswExtractError, IpswExtractionDeps, IpswExtractionRequest
 from symx.ipsw.model import IpswArtifact, IpswPlatform, IpswReleaseStatus, IpswSource
 from symx.ipsw.runners import ExtractionResult, extract
 from symx.model import ArtifactProcessingState
@@ -116,6 +114,7 @@ def put(path: Path, contents: str) -> None:
 
 class FakeProcess:
     def __init__(self, output: str = "", error: bytes = b"", returncode: int | None = 0) -> None:
+        self.pid = 12345
         self.stdout = io.StringIO(output)
         self.error = error
         self.returncode = returncode
@@ -134,7 +133,7 @@ class FakeProcess:
         self.returncode = 0
         self.on_exit()
 
-    def communicate(self, timeout: int | None = None) -> tuple[bytes, bytes]:
+    def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
         return b"", self.error
 
     def kill(self) -> None:
@@ -147,7 +146,7 @@ class StuckMountProcess(FakeProcess):
     def send_signal(self, sig: int) -> None:
         pass
 
-    def communicate(self, timeout: int | None = None) -> tuple[bytes, bytes]:
+    def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
         if timeout is not None and self.returncode is None:
             raise subprocess.TimeoutExpired("ipsw mount sys", timeout)
         return b"mount process killed, volume still mounted", b""
@@ -189,27 +188,44 @@ class ToolHarness:
         self.archive_paths: list[Path] = []
         self.events: list[str] = []
         self.previous_mount_clean: list[bool] = []
-        self.pem_db = extraction.vendored_ipsw_pem_db_path()
+        self.pem_db = aea.vendored_ipsw_pem_db_path()
         assert self.pem_db is not None
-        monkeypatch.setattr(
-            extraction,
-            "subprocess",
-            SimpleNamespace(
-                Popen=self.popen,
-                run=self.run,
-                PIPE=subprocess.PIPE,
-                STDOUT=subprocess.STDOUT,
-                TimeoutExpired=subprocess.TimeoutExpired,
+        self._real_is_mount = Path.is_mount
+        monkeypatch.setattr(extraction, "_default_deps", self.deps)
+
+    def is_mount(self, path: Path) -> bool:
+        return path in self.live_mounts or self._real_is_mount(path)
+
+    def kill_group(self, process: mounts.ManagedProcess) -> None:
+        assert isinstance(process, FakeProcess)
+        process.kill()
+
+    def deps(self) -> IpswExtractionDeps:
+        return IpswExtractionDeps(
+            preflight_aea=functools.partial(aea.preflight_ipsw_aea, run_command=self.run),
+            mount_sys=functools.partial(
+                mounts.mount_sys_image,
+                popen=self.popen,
+                kill_group=self.kill_group,
+                run_command=self.run,
+                is_mount=self.is_mount,
             ),
+            mount_rosetta=functools.partial(
+                mounts.mount_rosetta_image,
+                run_command=self.run,
+                is_mount=self.is_mount,
+            ),
+            materialize_dsc=functools.partial(
+                materialize.materialize_ipsw_dsc,
+                popen=self.popen,
+                kill_group=self.kill_group,
+                run_command=self.run,
+                is_mount=self.is_mount,
+            ),
+            splitter=self.split,
+            archiver=self,
+            symsort_runner=self.symsort,
         )
-        monkeypatch.setattr(mounts, "subprocess", extraction.subprocess)
-        monkeypatch.setattr(extraction, "_kill_process_group", lambda process: process.kill())
-        monkeypatch.setattr(extraction, "symsort", self.symsort)
-        monkeypatch.setattr(extraction, "dyld_split", self.split)
-        monkeypatch.setattr(directory_archive, "compress_directory", self.compress)
-        monkeypatch.setattr(directory_archive, "decompress_archive", self.decompress)
-        real_is_mount = Path.is_mount
-        monkeypatch.setattr(Path, "is_mount", lambda path: path in self.live_mounts or real_is_mount(path))
 
     def selected_system(self, command: list[str], allow_unselected: bool) -> str | None:
         selector = option(command, "--device")
@@ -238,19 +254,20 @@ class ToolHarness:
         assert command[:2] == ["ipsw", "extract"], command
         return self._extract_dsc(command)
 
-    def run(self, command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        self.commands.append(command)
-        if "aea" in command:
-            return self._aea(command)
+    def run(self, command: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        cmd = list(command)
+        self.commands.append(cmd)
+        if "aea" in cmd:
+            return self._aea(cmd)
 
-        assert command[0] == "hdiutil", command
-        if command[1] == "info":
-            return self._mount_inventory(command)
-        if command[1] == "attach":
-            return self._attach_rosetta(command)
+        assert cmd[0] == "hdiutil", cmd
+        if cmd[1] == "info":
+            return self._mount_inventory(cmd)
+        if cmd[1] == "attach":
+            return self._attach_rosetta(cmd)
 
-        assert command[1] == "detach", command
-        return self._detach(command)
+        assert cmd[1] == "detach", cmd
+        return self._detach(cmd)
 
     def _mount_system(self, command: list[str], log: io.TextIOBase, env: object) -> FakeProcess:
         member = self.selected_system(command, self.allow_unselected_mount)
@@ -355,15 +372,18 @@ class ToolHarness:
         output: Path,
         prefix: str,
         bundle: str,
-        source: Path,
+        source: Path | Sequence[Path],
         ignore_errors: bool = False,
     ) -> subprocess.CompletedProcess[bytes]:
         self.events.append("ordinary" if ignore_errors else "symsort")
-        for binary in source.rglob("*.dylib"):
-            # Stand-in for debug-ID addressing: different images have identical
-            # original paths, but their distinct IDs must survive accumulation.
-            debug_id = binary.read_text()
-            put(output / f"{debug_id}.sym", debug_id)
+        sources = [source] if isinstance(source, Path) else list(source)
+        for root in sources:
+            for binary in root.rglob("*.dylib"):
+                # Stand-in for debug-ID addressing: different images have identical
+                # original paths, but their distinct IDs must survive accumulation.
+                debug_id = binary.read_text()
+                put(output / f"{debug_id}.sym", debug_id)
+
         return subprocess.CompletedProcess(["symsorter"], 0, b"", b"")
 
     def compress(self, directory: Path) -> Path:
@@ -374,14 +394,17 @@ class ToolHarness:
             for file in directory.rglob("*"):
                 if file.is_file():
                     zipped.write(file, file.relative_to(directory))
+
         shutil.rmtree(directory)
+
         return archive
 
-    def decompress(self, archive: Path, target: Path) -> None:
+    def decompress(self, archive_path: Path, target_dir: Path) -> None:
         assert not self.request.ipsw_path.exists(), "release consumed IPSW before restoring splits"
         self.events.append("restore")
-        with zipfile.ZipFile(archive) as zipped:
-            zipped.extractall(target)
+
+        with zipfile.ZipFile(archive_path) as zipped:
+            zipped.extractall(target_dir)
 
 
 def permissive_tools(request: IpswExtractionRequest, monkeypatch: pytest.MonkeyPatch) -> ToolHarness:
@@ -650,36 +673,33 @@ def test_unresolved_mount_stops_runner_without_traversing_mount_or_starting_next
 @pytest.mark.parametrize("component", [{}, {"Info": {}}, {"Info": {"Path": ""}}])
 def test_malformed_systemos_is_rejected_before_any_subprocess(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     component: dict[str, object],
 ) -> None:
     row = identity()
     row["Manifest"] = {SYSTEM: component, "OS": {"Info": {"Path": FILESYSTEM}}}
     request = make_request(tmp_path, [row])
 
-    def unexpected_tool(*args: object, **kwargs: object) -> None:
+    def unexpected_tool(*args: object, **kwargs: object):
         pytest.fail("malformed SystemOS metadata reached subprocess work instead of failing planning")
 
-    monkeypatch.setattr(
-        extraction,
-        "subprocess",
-        SimpleNamespace(
-            run=unexpected_tool,
-            Popen=unexpected_tool,
-            PIPE=subprocess.PIPE,
-            STDOUT=subprocess.STDOUT,
-        ),
+    deps = IpswExtractionDeps(
+        preflight_aea=unexpected_tool,
+        mount_sys=unexpected_tool,
+        mount_rosetta=unexpected_tool,
+        materialize_dsc=unexpected_tool,
+        splitter=unexpected_tool,
+        symsort_runner=unexpected_tool,
     )
 
     with pytest.raises((ValueError, IpswExtractError)):
-        extraction.extract_ipsw(request)
+        extraction.extract_ipsw(request, deps=deps)
+
     assert request.ipsw_path.exists()
 
 
 @pytest.mark.parametrize("bad_member", ["missing", "duplicate", "../escape.dmg", "/absolute.dmg"])
 def test_invalid_image_members_are_rejected_before_any_subprocess(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     bad_member: str,
 ) -> None:
     member = COMMON if bad_member in ("missing", "duplicate") else bad_member
@@ -690,20 +710,19 @@ def test_invalid_image_members_are_rejected_before_any_subprocess(
             with zipfile.ZipFile(request.ipsw_path, "a") as archive:
                 archive.writestr(member, b"ambiguous second image")
 
-    def unexpected_tool(*args: object, **kwargs: object) -> None:
+    def unexpected_tool(*args: object, **kwargs: object):
         pytest.fail(f"invalid image member ({bad_member}) reached subprocess work instead of failing planning")
 
-    monkeypatch.setattr(
-        extraction,
-        "subprocess",
-        SimpleNamespace(
-            run=unexpected_tool,
-            Popen=unexpected_tool,
-            PIPE=subprocess.PIPE,
-            STDOUT=subprocess.STDOUT,
-        ),
+    deps = IpswExtractionDeps(
+        preflight_aea=unexpected_tool,
+        mount_sys=unexpected_tool,
+        mount_rosetta=unexpected_tool,
+        materialize_dsc=unexpected_tool,
+        splitter=unexpected_tool,
+        symsort_runner=unexpected_tool,
     )
 
     with pytest.raises((ValueError, IpswExtractError)):
-        extraction.extract_ipsw(request)
+        extraction.extract_ipsw(request, deps=deps)
+
     assert request.ipsw_path.exists()
