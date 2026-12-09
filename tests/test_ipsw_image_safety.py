@@ -11,7 +11,7 @@ from symx.ipsw.errors import IpswExtractError, IpswMountCleanupError
 from symx.ipsw.image_plan import build_extraction_plan
 from symx.ipsw.runners import extract
 from tests.fakes import FakeTimeout
-from tests.test_ipsw_systemos_images import COMMON, ToolHarness, LocalExtractor, identity, make_request, runner_storage
+from tests.test_ipsw_systemos_images import COMMON, LocalExtractor, ToolHarness, identity, make_request, runner_storage
 
 
 def test_relative_cli_paths_survive_private_subprocess_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -52,15 +52,15 @@ def test_upstream_casefold_basename_member_alias_is_rejected(tmp_path: Path, ali
         build_extraction_plan(request)
 
 
-def test_interruption_during_detach_confirmation_is_unsafe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_interruption_during_detach_confirmation_is_unsafe(tmp_path: Path) -> None:
     def interrupt(*args: object, **kwargs: object):
         raise KeyboardInterrupt()
 
-    monkeypatch.setattr(mounts.subprocess, "run", interrupt)
     root = tmp_path / "owned"
     with pytest.raises(IpswMountCleanupError):
-        with mounts.image_workspace(root):
+        with mounts.image_workspace(root, run_command=interrupt):
             (root / "image.dmg").touch()
+
     assert (root / "image.dmg").exists()
 
 
@@ -102,7 +102,7 @@ def test_continuous_mount_output_does_not_bypass_readiness_deadline(
         def readline(self, size: int = -1) -> str:
             self.reads += 1
             assert self.reads <= 2, "continuous output bypassed the readiness deadline"
-            return "still mounting...\\n"
+            return "still mounting...\n"
 
     def open_log(path: Path, *args, **kwargs):
         if path.name == "mount.log" and not args:
@@ -111,9 +111,21 @@ def test_continuous_mount_output_does_not_bypass_readiness_deadline(
 
     ticks = iter([0.0, 2000.0])
     monkeypatch.setattr(Path, "open", open_log)
-    monkeypatch.setattr(extraction.time, "monotonic", lambda: next(ticks))
+
+    image = build_extraction_plan(request).system_images[0]
     with pytest.raises(TimeoutError, match="mount sys timed out"):
-        extraction._IpswExtractionRun(request)._symsort_sys_image(build_extraction_plan(request).system_images[0])
+        with mounts.mount_sys_image(
+            request.ipsw_path,
+            image,
+            request.processing_dir / "mounts" / image.key,
+            popen=tools.popen,
+            kill_group=tools.kill_group,
+            run_command=tools.run,
+            is_mount=tools.is_mount,
+            monotonic=lambda: next(ticks),
+        ):
+            pass
+
     assert not tools.live_mounts
 
 
@@ -135,11 +147,21 @@ def test_readiness_timeout_reaps_process_and_detaches_before_deletion(
         log.flush()
         return process
 
-    monkeypatch.setattr(extraction.subprocess, "Popen", never_ready)
     ticks = iter([0.0, 2000.0])
-    monkeypatch.setattr(extraction.time, "monotonic", lambda: next(ticks))
+    image = build_extraction_plan(request).system_images[0]
     with pytest.raises(TimeoutError, match="mount sys timed out"):
-        extraction._IpswExtractionRun(request)._symsort_sys_image(build_extraction_plan(request).system_images[0])
+        with mounts.mount_sys_image(
+            request.ipsw_path,
+            image,
+            request.processing_dir / "mounts" / image.key,
+            popen=never_ready,
+            kill_group=tools.kill_group,
+            run_command=tools.run,
+            is_mount=tools.is_mount,
+            monotonic=lambda: next(ticks),
+        ):
+            pass
+
     assert not tools.live_mounts
     assert processes[0].returncode is not None
     assert not tools.mounts[0].backing.exists()

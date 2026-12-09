@@ -2,8 +2,10 @@
 
 import re
 import shlex
+import stat
 import subprocess
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -208,3 +210,126 @@ def describe_directory(directory: Path, max_entries: int = DEFAULT_DIRECTORY_SAM
     if data.get("sample_truncated"):
         lines.append(f"{indent}... showing first {max_entries} entries")
     return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class DirectoryTreeStats:
+    path: str
+    exists: bool
+    is_dir: bool
+    file_count: int = 0
+    total_file_size_bytes: int = 0
+    directory_count: int = 0
+    symlink_count: int = 0
+    other_entry_count: int = 0
+    error_count: int = 0
+
+    def to_span_data(self) -> dict[str, object]:
+        data: dict[str, object] = {
+            "path": self.path,
+            "exists": self.exists,
+            "is_dir": self.is_dir,
+        }
+        if not self.is_dir:
+            return data
+
+        data.update(
+            {
+                "file_count": self.file_count,
+                "total_file_size_bytes": self.total_file_size_bytes,
+                "directory_count": self.directory_count,
+                "symlink_count": self.symlink_count,
+                "other_entry_count": self.other_entry_count,
+            }
+        )
+        if self.error_count:
+            data["error_count"] = self.error_count
+        return data
+
+
+@dataclass(frozen=True)
+class DirectoryTreeStatsDelta:
+    file_count_delta: int
+    total_file_size_bytes_delta: int
+    directory_count_delta: int
+    symlink_count_delta: int
+    other_entry_count_delta: int
+
+    def to_span_data(self) -> dict[str, int]:
+        return {
+            "file_count_delta": self.file_count_delta,
+            "total_file_size_bytes_delta": self.total_file_size_bytes_delta,
+            "directory_count_delta": self.directory_count_delta,
+            "symlink_count_delta": self.symlink_count_delta,
+            "other_entry_count_delta": self.other_entry_count_delta,
+        }
+
+
+def directory_tree_stats(directory: Path) -> DirectoryTreeStats:
+    exists = directory.exists()
+    is_dir = directory.is_dir()
+    if not is_dir:
+        return DirectoryTreeStats(path=str(directory), exists=exists, is_dir=is_dir)
+
+    file_count = 0
+    total_file_size_bytes = 0
+    directory_count = 0
+    symlink_count = 0
+    other_entry_count = 0
+    error_count = 0
+    seen_files: set[tuple[int, int]] = set()
+    stack = [directory]
+
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(current.iterdir())
+        except OSError:
+            error_count += 1
+            continue
+
+        for entry in entries:
+            try:
+                entry_stat = entry.lstat()
+            except OSError:
+                error_count += 1
+                continue
+
+            mode = entry_stat.st_mode
+            if stat.S_ISDIR(mode):
+                directory_count += 1
+                stack.append(entry)
+            elif stat.S_ISREG(mode):
+                file_key = (entry_stat.st_dev, entry_stat.st_ino)
+                if file_key in seen_files:
+                    continue
+
+                seen_files.add(file_key)
+                file_count += 1
+                total_file_size_bytes += entry_stat.st_size
+            elif stat.S_ISLNK(mode):
+                symlink_count += 1
+            else:
+                other_entry_count += 1
+
+    return DirectoryTreeStats(
+        path=str(directory),
+        exists=exists,
+        is_dir=is_dir,
+        file_count=file_count,
+        total_file_size_bytes=total_file_size_bytes,
+        directory_count=directory_count,
+        symlink_count=symlink_count,
+        other_entry_count=other_entry_count,
+        error_count=error_count,
+    )
+
+
+def directory_tree_delta(before: DirectoryTreeStats, after: DirectoryTreeStats) -> DirectoryTreeStatsDelta:
+    return DirectoryTreeStatsDelta(
+        file_count_delta=after.file_count - before.file_count,
+        total_file_size_bytes_delta=after.total_file_size_bytes - before.total_file_size_bytes,
+        directory_count_delta=after.directory_count - before.directory_count,
+        symlink_count_delta=after.symlink_count - before.symlink_count,
+        other_entry_count_delta=after.other_entry_count - before.other_entry_count,
+    )
