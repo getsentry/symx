@@ -255,19 +255,23 @@ def test_download_meta_job_retries_partial_success(
         assert "retained 1 artifacts" in record.getMessage()
 
 
-def test_download_meta_job_retries_known_403_without_error(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    "stderr", [b"api returned status: 403 Forbidden", b"dial tcp 17.23.18.34:443: connect: connection refused"]
+)
+def test_download_meta_job_retries_transient_failure_without_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stderr: bytes
 ) -> None:
     attempts = []
 
     def fail(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
         attempts.append(args)
-        return make_completed_process(returncode=1, stderr=b"api returned status: 403 Forbidden")
+        return make_completed_process(returncode=1, stderr=stderr)
 
     monkeypatch.setattr("symx.ota.meta.subprocess.run", fail)
     monkeypatch.setattr("symx.ota.meta.time.sleep", lambda _: None)
     assert _download_meta_job(("ios", False)) == {}
     assert len(attempts) == 3
+    assert any(r.levelno == logging.WARNING and "Incomplete OTA meta" in r.getMessage() for r in caplog.records)
     assert not any(r.levelno >= logging.ERROR for r in caplog.records)
 
 

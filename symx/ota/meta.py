@@ -85,7 +85,7 @@ _MAX_FETCH_ATTEMPTS = 3
 _KNOWN_FORBIDDEN = "api returned status: 403 Forbidden"
 _TRANSIENT_FETCH_ERROR = re.compile(
     r"x509: certificate has expired or is not yet valid|i/o timeout|timed out|timeout awaiting response headers|"
-    r"context deadline exceeded|connection reset by peer|temporary failure in name resolution|"
+    r"context deadline exceeded|connect: connection refused\b|connection reset by peer|temporary failure in name resolution|"
     r"server misbehaving|(?:api returned status:|failed to connect to URL:|HTTP(?:/\d(?:\.\d)?)?)\s+(?:429|5\d\d)\b",
     re.IGNORECASE,
 )
