@@ -15,12 +15,12 @@ jobs:
       - name: uv version
         run: uv --version
       - name: uv sync
-        run: uv sync
+        run: uv sync --locked
       - name: ruff
-        run: uv run ruff check
+        run: uv run --locked ruff check
       - name: ruff format
-        run: uv run ruff format --check
+        run: uv run --locked ruff format --check
       - name: ty
-        run: uv run ty check
+        run: uv run --locked ty check
       - name: pytest
-        run: uv run pytest
+        run: uv run --locked pytest
