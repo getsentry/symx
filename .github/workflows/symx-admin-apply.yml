@@ -64,7 +64,7 @@ jobs:
         run: |
           source .github/scripts/bootstrap-uv.sh
           uv --version
-          uv sync
+          uv sync --locked
 
       - name: Apply admin batch
         id: apply
@@ -74,7 +74,7 @@ jobs:
           REQUEST_JSON: ${{ inputs.request_json }}
         run: |
           mkdir -p admin-apply
-          uv run python -m symx admin apply-batch \
+          uv run --locked python -m symx admin apply-batch \
             --storage "$SYMX_STORE" \
             --request-json "$REQUEST_JSON" \
             --result-path admin-apply/symx_admin_apply_result.json

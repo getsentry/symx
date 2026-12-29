@@ -56,7 +56,7 @@ jobs:
             set -euo pipefail
             source .github/scripts/bootstrap-uv.sh
             uv --version
-            uv sync
+            uv sync --locked
             python3 .github/scripts/gha_deps.py install-symsorter --output symsorter
             pwd
             ls -la
@@ -79,7 +79,7 @@ jobs:
           set -o pipefail
           {
             set -euo pipefail
-            uv run python scripts/run_symx_gha.py
+            uv run --locked python scripts/run_symx_gha.py
           } 2>&1 | tee .github/logs/extract-simulator.log
         env:
           SENTRY_DSN: ${{ secrets.SENTRY_DSN }}

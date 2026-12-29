@@ -61,7 +61,7 @@ jobs:
             set -euo pipefail
             source .github/scripts/bootstrap-uv.sh
             uv --version
-            uv sync
+            uv sync --locked
           } 2>&1 | tee .github/logs/install-dependencies.log
 
       - name: Install ipsw
@@ -109,7 +109,7 @@ jobs:
           set -o pipefail
           {
             set -euo pipefail
-            uv run python scripts/run_symx_gha.py
+            uv run --locked python scripts/run_symx_gha.py
           } 2>&1 | tee .github/logs/symx.log
         env:
           SENTRY_DSN: ${{ secrets.SENTRY_DSN }}

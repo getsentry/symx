@@ -30,15 +30,15 @@ jobs:
         run: |
           source .github/scripts/bootstrap-uv.sh
           uv --version
-          uv sync
+          uv sync --locked
 
       - name: Build coverage page
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SYMX_ADMIN_CACHE_DIR: ${{ runner.temp }}/symx-admin
         run: |
-          uv run symx admin sync --cache-dir "$SYMX_ADMIN_CACHE_DIR"
-          uv run symx stats coverage-html \
+          uv run --locked symx admin sync --cache-dir "$SYMX_ADMIN_CACHE_DIR"
+          uv run --locked symx stats coverage-html \
             --cache-dir "$SYMX_ADMIN_CACHE_DIR" \
             --output site/index.html
 
