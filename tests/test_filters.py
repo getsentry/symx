@@ -4,7 +4,7 @@ Tests for artifact filtering logic used by mirror/extract workflows.
 These filters determine which artifacts get processed in each workflow stage.
 """
 
-from datetime import date, timedelta
+from datetime import date
 
 from pydantic import HttpUrl
 
@@ -47,15 +47,11 @@ def test_mirror_filter_includes_indexed_artifact_from_current_year() -> None:
 
 
 def test_mirror_filter_includes_indexed_artifact_from_previous_year() -> None:
-    last_year = date.today() - timedelta(days=365)
     artifact = make_artifact(
-        released=last_year,
+        released=date(date.today().year - 1, 1, 1),
         sources=[make_source(ArtifactProcessingState.INDEXED)],
     )
-    result = mirror_filter([artifact])
-    # Should include if within current year - 1
-    if last_year.year >= date.today().year - 1:
-        assert artifact in result
+    assert mirror_filter([artifact]) == [artifact]
 
 
 def test_mirror_filter_excludes_already_mirrored() -> None:
@@ -67,9 +63,8 @@ def test_mirror_filter_excludes_already_mirrored() -> None:
 
 
 def test_mirror_filter_excludes_old_artifacts() -> None:
-    two_years_ago = date.today().replace(year=date.today().year - 2)
     artifact = make_artifact(
-        released=two_years_ago,
+        released=date(date.today().year - 2, 12, 31),
         sources=[make_source(ArtifactProcessingState.INDEXED)],
     )
     assert mirror_filter([artifact]) == []
